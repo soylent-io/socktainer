@@ -1,0 +1,26 @@
+schema: spec-driven
+
+context: |
+  Clone of socktainer/socktainer (Swift, Vapor): a Docker Engine API (v1.51)
+  served on a Unix socket, backed by Apple `container` through its Swift
+  client library (ContainerAPIClient over XPC to container-apiserver). Each
+  Docker container is one Apple container, i.e. one Virtualization.framework
+  VM. On Intel Macs it runs on the soylent-io forks: `../container`
+  (1.7.1-multiarch.1) and `../containerization` (0.59.0-multiarch.1), whose
+  Intel plan is in `../containerization/openspec/reference/intel-host/`.
+
+  The work is done in the blocks of openspec/reference/docker-engine/README.md;
+  facts read from code and upstream are in findings.md there, choices in
+  decisions.md. One change per block, created when the block starts and
+  archived when it is merged; main specs state only what is built.
+
+rules:
+  proposal:
+    - A change names its block, links the findings it acts on, and updates its row in reference/docker-engine/README.md in the same commit
+    - Say which repository each part lands in (socktainer, container, containerization) and whether it is offered upstream
+  specs:
+    - A requirement is stated as Docker client behaviour (docker CLI, Compose, Testcontainers) against the socket; it names the host architecture when it holds on one only
+  tasks:
+    - A task that runs containers names the host it needs (Intel Mac or Apple silicon Mac); nothing is marked done from a run on the other one
+    - Code changes follow AGENTS.md (Conventional Commits, unit test per fix or feature, make fmt, StdioPipes); DCO sign-off only on commits sent upstream
+    - Tasks never dictate the content of docstrings or code comments; design rationale stays in the change's design.md
