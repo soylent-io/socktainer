@@ -18,7 +18,7 @@ scenario_web_db() {
     fi
     ((rc == 0)) || compose $p logs --no-color | tail -30
     compose $p down -v || rc=1
-    docker volume ls -q | grep >/dev/null "^${CT_PREFIX}${p}_dbdata$" && fail "down -v left the volume" && rc=1
+    docker volume ls -q | grep >/dev/null "^${CT_PREFIX}${p}_dbdata$" && { fail "down -v left the volume"; rc=1; }
     return $rc
 }
 

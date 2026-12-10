@@ -82,7 +82,7 @@ scenario_ci_networks() {
     for n in test1 test2 foo; do docker network create "${CT_PREFIX}$n" || return 1; done
     docker network rm "${CT_PREFIX}foo" || return 1
     docker network prune --filter "name=${CT_PREFIX}test" --force || return 1
-    docker network ls --format '{{.Name}}' | grep >/dev/null "^${CT_PREFIX}test" && fail "prune by name left networks" && return 1
+    docker network ls --format '{{.Name}}' | grep >/dev/null "^${CT_PREFIX}test" && { fail "prune by name left networks"; return 1; }
     docker network create "${CT_PREFIX}bar" --label 'test=true' || return 1
     expect_eq true "$(docker network inspect "${CT_PREFIX}bar" | jq -r '.[0].Labels.test // empty')" "network label"
 }
@@ -139,7 +139,7 @@ scenario_logs_follow() {
     local c="${CT_PREFIX}logs" out
     docker run -d --name "$c" "$ALPINE" sh -c 'for i in 1 2 3; do echo line$i; sleep 1; done' || return 1
     out=$(timeout 30 docker logs -f "$c") || return 1
-    expect_eq "line1 line2 line3" "$(echo $out)" "followed logs"
+    expect_eq "line1 line2 line3" "$(paste -sd" " - <<<"$out")" "followed logs"
 }
 
 scenario_cp() {
@@ -198,7 +198,7 @@ EOF
     echo "built" >"$dir/hello.txt"
     DOCKER_BUILDKIT=0 docker build -t "$tag" "$dir" || return 1
     out=$(docker run --rm "$tag") || return 1
-    expect_eq "built $(host_arch)" "$(echo $out)" "built image output" || return 1
+    expect_eq "built $(host_arch)" "$(paste -sd" " - <<<"$out")" "built image output" || return 1
     docker rmi "$tag"
     rm -rf "$dir"
 }
@@ -206,7 +206,7 @@ EOF
 scenario_inspect_ps_labels() {
     local c="${CT_PREFIX}ps"
     docker run -d --name "$c" --label "$CT_LABEL" --label sct.k=v "$ALPINE" sleep 300 || return 1
-    docker ps --filter label=sct.k=v --format '{{.Names}}' | grep >/dev/nullx "$c" || fail "ps label filter" || return 1
+    docker ps --filter label=sct.k=v --format '{{.Names}}' | grep -x "$c" >/dev/null || fail "ps label filter" || return 1
     expect_eq v "$(docker inspect -f '{{index .Config.Labels "sct.k"}}' "$c")" "inspect label" || return 1
     expect_eq true "$(docker inspect -f '{{.State.Running}}' "$c")" "running"
 }
@@ -265,6 +265,17 @@ scenario_network_container_mode() {
     local c="${CT_PREFIX}nsmain"
     docker run -d --name "$c" "$BUSYBOX" sh -c 'mkdir -p /w && echo shared > /w/index.html && httpd -f -p 8000 -h /w' || return 1
     retry 30 docker run --rm --network "container:$c" "$ALPINE" wget -qO- http://127.0.0.1:8000/
+}
+
+# A failed start must end `docker run` with an error. On x86_64 an arm64-only
+# image cannot exec (no Rosetta, no fallback), which makes the start fail.
+scenario_run_start_fails() {
+    [ "$(uname -m)" = x86_64 ] || return 77
+    local img=arm64v8/alpine:3.20 rc=0
+    timeout 90 docker run --rm --name "${CT_PREFIX}arm" --platform linux/arm64 "$img" true || rc=$?
+    docker rmi "$img" >/dev/null 2>&1
+    ((rc == 124 || rc == 137)) && { fail "docker run hung after the failed start"; return 1; }
+    ((rc != 0)) || fail "arm64 image ran on x86_64"
 }
 
 scenario_static_ip() {
