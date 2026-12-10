@@ -1,5 +1,5 @@
 {
-  "originHash" : "a102224b94e488151f2b20890df47f543385b9ac50c4f0f8ccd01a883b77615d",
+  "originHash" : "e1d9108d22644cadd191b31be7ec693da8a287fddce4b12bcd28b9495cb7d468",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -33,8 +33,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/soylent-io/container.git",
       "state" : {
-        "revision" : "949a62f7d95bf8b35df0b35b9f61069632607961",
-        "version" : "1.7.1-multiarch.1"
+        "revision" : "5c91bf22e38ada1483f9ebd46d5d3f1b01bc6900",
+        "version" : "1.7.1-multiarch.3"
       }
     },
     {
@@ -42,8 +42,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/soylent-io/containerization.git",
       "state" : {
-        "revision" : "23de913dd7eb393ef90bf1910de4bb6c1c644fba",
-        "version" : "0.59.0-multiarch.1"
+        "revision" : "194768ca01159395c198510008bece1644236287",
+        "version" : "0.60.0-multiarch.2"
       }
     },
     {
