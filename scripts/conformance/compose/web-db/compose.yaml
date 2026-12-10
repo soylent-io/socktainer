@@ -1,0 +1,32 @@
+# web + database: named volume, published port, service-name DNS.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: sct
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+  web:
+    image: alpine:3.20
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "18081:8080"
+    command:
+      - sh
+      - -c
+      - |
+        apk add --no-cache postgresql17-client busybox-extras >/dev/null
+        mkdir -p /w
+        while true; do
+          PGPASSWORD=sct psql -h db -U postgres -tAc 'select 40+2' > /w/index.html 2>&1
+          busybox-extras httpd -f -p 8080 -h /w & pid=$$!
+          sleep 5; kill $$pid
+        done
+volumes:
+  dbdata:
