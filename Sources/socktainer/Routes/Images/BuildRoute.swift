@@ -64,7 +64,7 @@ struct RESTBuildQuery: Vapor.Content {
         self.nocache = false
         self.rm = true
         self.forcerm = false
-        self.platform = "linux/arm64"
+        self.platform = ""
         self.target = ""
         self.outputs = ""
         self.version = "1"
