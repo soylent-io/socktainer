@@ -40,8 +40,8 @@ Marks: **[v]** checked, with how; **[i]** inferred; **[?]** to check.
 | # | Block | Repo | Needs | Change |
 |---|---|---|---|---|
 | B0 | Spike: build socktainer against the soylent-io forks on the Intel Mac; run `make test` and the CI integration steps; `docker run`, `exec`, `logs`, `build`, a two-service Compose project. Answers Q1, Q2 | socktainer | — | [`engine-spike`](../../changes/engine-spike/) |
-| B1 | Host architecture: dependency switch to the forks (D-deps), host arch instead of `arm64` in `/version`, `/build` and the builder (F-arm64-hardcoded), no Rosetta fallback on x86_64 (F-rosetta-fallback), version check accepts the fork | socktainer | B0 | — |
-| B2 | Conformance harness: docker CLI scenarios, Compose sample projects, Testcontainers (Go, Java) against the socket; run on both hosts; a parity table that extends upstream #14 with client results (Q7) | socktainer | B1 | — |
+| B1 | Host architecture: dependency switch to the forks (D-deps), host arch instead of `arm64` in `/version`, `/build` and the builder (F-arm64-hardcoded), no Rosetta fallback on x86_64 (F-rosetta-fallback), version check accepts the fork | socktainer | B0 | [`host-arch`](../../changes/host-arch/) |
+| B2 | Conformance harness: docker CLI scenarios, Compose sample projects, Testcontainers (Go, Java) against the socket; run on both hosts; a parity table that extends upstream #14 with client results (Q7) | socktainer | B1 | [`conformance-harness`](../../changes/conformance-harness/) |
 | B3 | Missing endpoints that the forks can back: `/commit` on `container commit` (F-container-commit), `/containers/{id}/top` via exec in the guest, `pause`/`unpause` on VM pause (F-vm-pause, Q5) | socktainer, container | B2 | — |
 | B4 | Shared namespaces: `--network container:X`, `--pid container:X`, `--ipc container:X`, Compose `network_mode: service:X` as several containers in one VM (`LinuxPod`, F-linuxpod), exposed through container's apiserver (Q4) | container, socktainer | B2 | — |
 | B5 | Networking gaps: static IPs (`--ip`, IPAM) via an address request in container's network plugin (F-static-ip); `network connect` after create stays a no-op unless VZ gains NIC hotplug (F-network-connect) | container, socktainer | B2 | — |
@@ -67,7 +67,7 @@ meaning the Mac's network (a VM has its own; F-host-mode); devices and real `--p
 
 | Q | Question | Blocks | How to answer |
 |---|---|---|---|
-| Q1 | Does socktainer build and pass `make test` against `soylent-io/container` 1.7.1-multiarch.1 and `soylent-io/containerization` 0.59.0-multiarch.1 on x86_64? | B0 | B0: switch the two packages and build |
+| Q1 | Does socktainer build and pass `make test` against `soylent-io/container` 1.7.1-multiarch.1 and `soylent-io/containerization` 0.59.0-multiarch.1 on x86_64? | B0 | **Yes**, unchanged: 1474 tests pass (F-spike-build, F-spike-tests) |
 | Q2 | Do the CI integration steps (`.github/workflows/pr-check.yaml`) pass on the Intel Mac? | B0 | B0: run them by hand against the socket |
 | Q3 | Will upstream take Intel support? AGENTS.md says "Apple Silicon (arm64) only" | B9 | ask in an issue once B1 works |
 | Q4 | How should container's apiserver expose a pod: a new resource, or a container that joins another's VM? Who owns the pod's lifetime? | B4 | design in B4 from `RuntimeService` and `LinuxPod` |

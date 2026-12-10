@@ -34,6 +34,10 @@ exactly (F-deps). Builds for Intel use `soylent-io/container` 1.7.1-multiarch.1 
 `soylent-io/containerization` 0.59.0-multiarch.1 (F-fork-pair); how the two dependency sets
 coexist (a build setting, or the forks everywhere) is decided in B1 from B0's results.
 
+2026-12-10, B1: the forks everywhere — one `Package.resolved`, and the fork pair keeps arm64 as
+upstream has it; upstream PRs are cut from `upstream/main` without the dependency commit
+(`host-arch` design H1).
+
 ## D-both-arch — Apple silicon and Intel
 
 2026-12-09. `darwin/arm64` with Apple's container, `darwin/amd64` with the forks; guests of the

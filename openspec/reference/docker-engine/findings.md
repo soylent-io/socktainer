@@ -96,3 +96,49 @@ development Mac. Marks as in `README.md`.
 - **F-builder-amd64** — The fork's builder image `ghcr.io/soylent-io/container-builder-shim/builder:0.13.3-multiarch.1`
   runs as `linux/amd64` on the Intel Mac and `container build` works [v: `container list`,
   image built 2026-12-09].
+
+## B0 spike (`engine-spike`), Intel Mac, 2026-12-10
+
+Host: MacBookPro16,2 (i5-1038NG7, 8 threads, 16 GB), macOS 26.7.3 (25G342), Swift 6.3.3
+(swiftly toolchain, Command Line Tools only, no Xcode), container 1.7.1-multiarch.1
+(`8a685ea`), docker CLI 29.8.2, Compose v5.5.0.
+
+- **F-spike-build** — With only `Package.swift` switched to the forks, `swift package resolve`
+  takes 14 min (cold) and `make build` 19.5 min (cold, debug); no source change needed. Warnings
+  only: 46 × `init(cString:)` deprecated, 22 × redundant `await` [v: `make build`].
+- **F-spike-tests** — `make test`: 1474 tests in 228 suites pass on x86_64 against the forks
+  (7 min incl. build) [v: `make test`]. Answers Q1: yes.
+- **F-spike-version-check** — The pin resolves to `1.7.1-multiarch.1`, but the check took only
+  `1.7.1` from the apiserver, so socktainer warned "version mismatch" against its own fork and
+  would have accepted Apple's `1.7.1` [v: startup log]. Fixed in B1.
+- **F-spike-version-arch** — `docker version` shows `OS/Arch: macOS/arm64`; `docker info` shows
+  `Architecture: x86_64` (it already used `Platform.current`) [v: CLI]. `/build` already
+  defaulted to the host arch (`Arch.hostArchitecture()`); the `linux/arm64` query default was
+  dead code. Fixed in B1.
+- **F-spike-cli** — Pass on Intel: version, image pull/tag/inspect/rm, networks, run with arch
+  `x86_64`, exit codes, env + stdin, exec (output, exit code, env, workdir), logs and `logs -f`,
+  `cp` both ways, `stop`, `rm`, labels/`ps` filters, `wait`, `stats`, named volumes, bind mounts
+  [v: `scripts/conformance/run.sh cli`, first run]. Expected failures: `top`, `pause`,
+  `commit` (not implemented), `rename` of a started container, `--ip`.
+- **F-spike-buildx** — Docker CLI 29's `docker build` is buildx. `/_ping` sends an empty
+  `Builder-Version`, so buildx uses the docker-container driver: it boots
+  `moby/buildkit:buildx-stable-1` as a container through socktainer (works) and leaves the
+  result in its cache ("No output specified"), so `docker build -t x .` produces no image.
+  `DOCKER_BUILDKIT=0 docker build` uses socktainer's `/build` [v: CLI]. Defect for B3+ ranking.
+- **F-spike-container-mode** — `--network container:X` is passed to container as a network
+  name; start fails with `no network for id container:X`, and `docker run` then hangs: the
+  parked attach stream is never closed after the failed start, and the CLI ignores SIGTERM
+  (sig-proxy) [v: socktainer log, `ps`]. Confirms F-shared-ns-ignored; the hang is a defect of
+  its own (arch-neutral).
+- **F-spike-vmnet-wedge** — At ~03:31 the macOS InternetSharing daemon (`com.apple.NetworkSharing`,
+  which vmnet uses) stopped answering; from then on every VM stop waited ~8 s and failed with
+  VZ "The virtual machine stopped unexpectedly", `container network create` timed out at
+  "starting vmnet network", and after `container system stop` the apiserver cannot start (its
+  default network blocks on the same daemon). Same with the `container` CLI, so not socktainer.
+  Other VMs (Lima, buildkit) were using vmnet at the time. Recovery needs
+  `sudo launchctl kickstart -k system/com.apple.NetworkSharing` or a reboot [v: system logs,
+  `log show --predicate 'process == "InternetSharing"'`]. While wedged, `docker rm -f` fails
+  because socktainer stops before deleting; `container rm -f` works.
+- **F-spike-fork-installer** — The fork's 1.7.1-multiarch.1 release has only an x86_64
+  installer; upstream CI's integration job runs on arm64 runners, so it needs an arm64 or
+  universal fork installer (B8) [v: `gh release view`].
