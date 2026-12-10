@@ -40,8 +40,8 @@ Marks: **[v]** checked, with how; **[i]** inferred; **[?]** to check.
 
 | # | Block | Repo | Needs | Change |
 |---|---|---|---|---|
-| B0 | Spike: build socktainer against the soylent-io forks on the Intel Mac; run `make test` and the CI integration steps; `docker run`, `exec`, `logs`, `build`, a two-service Compose project. Answers Q1, Q2 | socktainer | — | [`engine-spike`](../../changes/engine-spike/) |
-| B1 | Host architecture: dependency switch to the forks (D-deps), host arch instead of `arm64` in `/version`, `/build` and the builder (F-arm64-hardcoded), no Rosetta fallback on x86_64 (F-rosetta-fallback), version check accepts the fork | socktainer | B0 | [`host-arch`](../../changes/host-arch/) |
+| B0 | Spike: build socktainer against the soylent-io forks on the Intel Mac; run `make test` and the CI integration steps; `docker run`, `exec`, `logs`, `build`, a two-service Compose project. Answers Q1, Q2 | socktainer | — | [`engine-spike`](../../changes/archive/2026-12-10-engine-spike/) |
+| B1 | Host architecture: dependency switch to the forks (D-deps), host arch instead of `arm64` in `/version`, `/build` and the builder (F-arm64-hardcoded), no Rosetta fallback on x86_64 (F-rosetta-fallback), version check accepts the fork | socktainer | B0 | [`host-arch`](../../changes/archive/2026-12-10-host-arch/) |
 | B2 | Conformance harness: docker CLI scenarios, Compose sample projects, Testcontainers (Go, Java) against the socket; run on both hosts; a parity table that extends upstream #14 with client results (Q7) | socktainer | B1 | [`conformance-harness`](../../changes/conformance-harness/) |
 | B2a | DNS forwarder on amd64: a multi-arch `dns-forwarder` image and the pin, so containers resolve each other by name on Intel (F-dns-forwarder-arm64); unblocks Compose and Testcontainers networks | socktainer, dns-forwarder | B2 | — |
 | B3 | Missing endpoints that the forks can back: `/commit` on `container commit` (F-container-commit), `/containers/{id}/top` via exec in the guest, `pause`/`unpause` on VM pause (F-vm-pause, Q5) | socktainer, container | B2 | — |
