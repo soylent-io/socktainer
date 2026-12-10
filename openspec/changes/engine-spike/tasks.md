@@ -9,11 +9,11 @@
 
 - [x] 2.1 Start socktainer against the running apiserver (S2); version check passes (F-version-check); `docker version` and `docker info` with `DOCKER_HOST`: check warns (F-spike-version-check), arch wrong in `/version` (F-spike-version-arch)
 - [x] 2.2 The integration job's `docker` commands from `pr-check.yaml`, as a script (S3, Q2): `scripts/conformance/cli.sh` `ci_*`
-- [ ] 2.3 `docker run`, `exec`, `logs -f`, `cp` both ways, `stop`, `rm`; `docker build` of a small Dockerfile (F-arm64-hardcoded)
-- [ ] 2.4 Compose: web + database, a named volume, a published port, service-name DNS; `up`, `ps`, `logs`, `down -v`
-- [ ] 2.5 A Testcontainers smoke test (one language) against the socket
+- [x] 2.3 `docker run`, `exec`, `logs -f`, `cp` both ways, `stop`, `rm`; `docker build` of a small Dockerfile (F-arm64-hardcoded): pass; buildx builds no image (F-spike-buildx)
+- [x] 2.4 Compose: web + database, a named volume, a published port, service-name DNS; `up`, `ps`, `logs`, `down -v`: all but DNS work (F-dns-forwarder-arm64)
+- [x] 2.5 A Testcontainers smoke test (one language) against the socket: Go, 3 of 4 pass (F-dns-forwarder-arm64)
 
 ## 3. Record
 
-- [ ] 3.1 `findings.md`: what ran, what failed and why, the patches on the spike branch, the defects for B1 and B2
-- [ ] 3.2 Reference README: answer Q1, Q2; link this change's archive in B0's row once merged
+- [x] 3.1 `findings.md`: what ran, what failed and why, the patches on the spike branch, the defects for B1 and B2
+- [x] 3.2 Reference README: answer Q1, Q2; link this change's archive in B0's row once merged

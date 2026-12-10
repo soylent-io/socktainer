@@ -11,6 +11,7 @@ change in `openspec/changes/`.
 | `README.md` | this page: rules, blocks in order of work, open questions | the order and the scope |
 | `findings.md` | what the code and upstream say today, with how each point was checked | the starting state |
 | `decisions.md` | choices that span blocks | the choices |
+| `parity.md` | what real clients do against socktainer, per host | client results |
 
 Marks: **[v]** checked, with how; **[i]** inferred; **[?]** to check.
 
@@ -42,6 +43,7 @@ Marks: **[v]** checked, with how; **[i]** inferred; **[?]** to check.
 | B0 | Spike: build socktainer against the soylent-io forks on the Intel Mac; run `make test` and the CI integration steps; `docker run`, `exec`, `logs`, `build`, a two-service Compose project. Answers Q1, Q2 | socktainer | — | [`engine-spike`](../../changes/engine-spike/) |
 | B1 | Host architecture: dependency switch to the forks (D-deps), host arch instead of `arm64` in `/version`, `/build` and the builder (F-arm64-hardcoded), no Rosetta fallback on x86_64 (F-rosetta-fallback), version check accepts the fork | socktainer | B0 | [`host-arch`](../../changes/host-arch/) |
 | B2 | Conformance harness: docker CLI scenarios, Compose sample projects, Testcontainers (Go, Java) against the socket; run on both hosts; a parity table that extends upstream #14 with client results (Q7) | socktainer | B1 | [`conformance-harness`](../../changes/conformance-harness/) |
+| B2a | DNS forwarder on amd64: a multi-arch `dns-forwarder` image and the pin, so containers resolve each other by name on Intel (F-dns-forwarder-arm64); unblocks Compose and Testcontainers networks | socktainer, dns-forwarder | B2 | — |
 | B3 | Missing endpoints that the forks can back: `/commit` on `container commit` (F-container-commit), `/containers/{id}/top` via exec in the guest, `pause`/`unpause` on VM pause (F-vm-pause, Q5) | socktainer, container | B2 | — |
 | B4 | Shared namespaces: `--network container:X`, `--pid container:X`, `--ipc container:X`, Compose `network_mode: service:X` as several containers in one VM (`LinuxPod`, F-linuxpod), exposed through container's apiserver (Q4) | container, socktainer | B2 | — |
 | B5 | Networking gaps: static IPs (`--ip`, IPAM) via an address request in container's network plugin (F-static-ip); `network connect` after create stays a no-op unless VZ gains NIC hotplug (F-network-connect) | container, socktainer | B2 | — |
@@ -55,6 +57,13 @@ Why this order:
 - **B0 first.** Nothing has run socktainer on Intel or against the forks; the spike sizes B1.
 - **B1 before B2.** The harness has to run on the development Mac, which is Intel.
 - **B2 before B3–B7.** The gaps are ranked by what real clients hit, not by the endpoint list.
+- **B2a next.** B2's run (`parity.md`) shows one defect behind five of twelve failures, including
+  every Compose project: service-name DNS is down on Intel (F-dns-forwarder-arm64).
+- **Then by client impact:** `docker build` without an image (F-spike-buildx, add to B3) and
+  `docker run` hanging after any failed start (F-start-fail-hang, add to B3; arch-neutral, offer
+  upstream) break common workflows; the `--network container:X` mode itself is B4; `top`,
+  `pause`, `commit`, `rename` (B3) and `--ip` (B5) are rarer. B6 and B7 need measurements, not
+  client fixes.
 - **B4 is the large one.** It changes container's runtime model (one `LinuxContainer` per
   runtime helper, F-runtime-one-container) and is the only way to support Docker's
   namespace-sharing modes.
@@ -68,10 +77,10 @@ meaning the Mac's network (a VM has its own; F-host-mode); devices and real `--p
 | Q | Question | Blocks | How to answer |
 |---|---|---|---|
 | Q1 | Does socktainer build and pass `make test` against `soylent-io/container` 1.7.1-multiarch.1 and `soylent-io/containerization` 0.59.0-multiarch.1 on x86_64? | B0 | **Yes**, unchanged: 1474 tests pass (F-spike-build, F-spike-tests) |
-| Q2 | Do the CI integration steps (`.github/workflows/pr-check.yaml`) pass on the Intel Mac? | B0 | B0: run them by hand against the socket |
+| Q2 | Do the CI integration steps (`.github/workflows/pr-check.yaml`) pass on the Intel Mac? | B0 | **Yes**: all six `ci_*` scenarios pass; CI itself needs an arm64 fork installer (F-ci-steps-intel, F-spike-fork-installer) |
 | Q3 | Will upstream take Intel support? AGENTS.md says "Apple Silicon (arm64) only" | B9 | ask in an issue once B1 works |
 | Q4 | How should container's apiserver expose a pod: a new resource, or a container that joins another's VM? Who owns the pod's lifetime? | B4 | design in B4 from `RuntimeService` and `LinuxPod` |
 | Q5 | Does VZ pause/resume keep vminitd's vsock connections and timers healthy long enough for `docker pause`? | B3 | spike with `VirtualMachineInstance.pause()` |
 | Q6 | Does Virtualization.framework's traditional balloon reclaim enough without free page reporting to matter for density? | B6 | measure with a balloon on an idle container |
-| Q7 | Which client suites define "done": Compose's e2e tests, Testcontainers' module tests, or a curated scenario list? | B2 | try each against the socket in B2 |
+| Q7 | Which client suites define "done": Compose's e2e tests, Testcontainers' module tests, or a curated scenario list? | B2 | **A curated scenario list** (`scripts/conformance/`), grown per block; results in `parity.md` (C5) |
 | Q8 | Which Apple silicon Mac runs the arm64 checks, and can it be a self-hosted runner? | B0–B2 | — |

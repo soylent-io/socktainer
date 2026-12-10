@@ -4,8 +4,8 @@
 
 On an x86_64 Mac with soylent-io/container running, socktainer SHALL serve the Docker Engine
 API on its socket so that the `docker` CLI runs a `linux/amd64` container as one Apple
-container, and `docker compose up` starts a multi-service project whose services reach each
-other by service name.
+container, and `docker compose up` starts a multi-service project with a healthcheck, a named
+volume and a published port. Service-name DNS on Intel is not yet built (B2a).
 
 #### Scenario: docker run
 
@@ -15,5 +15,5 @@ other by service name.
 
 #### Scenario: Compose project
 
-- **WHEN** `docker compose up -d` starts a web service and a database service with a named volume
-- **THEN** the web service reaches the database by its service name, and its published port answers on the Mac
+- **WHEN** `docker compose up -d --wait` starts a database service with a healthcheck and a named volume, and a web service with a published port
+- **THEN** both services report healthy or running, the published port is bound on the Mac, and `docker compose down -v` removes the volume

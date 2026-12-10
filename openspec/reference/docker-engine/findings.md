@@ -130,15 +130,48 @@ Host: MacBookPro16,2 (i5-1038NG7, 8 threads, 16 GB), macOS 26.7.3 (25G342), Swif
   parked attach stream is never closed after the failed start, and the CLI ignores SIGTERM
   (sig-proxy) [v: socktainer log, `ps`]. Confirms F-shared-ns-ignored; the hang is a defect of
   its own (arch-neutral).
-- **F-spike-vmnet-wedge** — At ~03:31 the macOS InternetSharing daemon (`com.apple.NetworkSharing`,
-  which vmnet uses) stopped answering; from then on every VM stop waited ~8 s and failed with
-  VZ "The virtual machine stopped unexpectedly", `container network create` timed out at
-  "starting vmnet network", and after `container system stop` the apiserver cannot start (its
-  default network blocks on the same daemon). Same with the `container` CLI, so not socktainer.
-  Other VMs (Lima, buildkit) were using vmnet at the time. Recovery needs
-  `sudo launchctl kickstart -k system/com.apple.NetworkSharing` or a reboot [v: system logs,
-  `log show --predicate 'process == "InternetSharing"'`]. While wedged, `docker rm -f` fails
-  because socktainer stops before deleting; `container rm -f` works.
+- **F-spike-vmnet-wedge** — At 03:31 the macOS InternetSharing daemon (which vmnet uses) stopped
+  answering, and from then on every VM stop and `container network create` failed or hung; after
+  a restart the apiserver could not start. Cause: a VM started on a network whose bridge had been
+  stopped at 03:18; the kernel logged `bridge102: attached (recycled)` and `route already exists:
+  192.168.254.0->bridge102`, and InternetSharing waited forever for
+  `mis_vmnet_interface_attached_callback`, answering nothing else. container-network-vmnet then
+  blocked in `vmnet_network_create` (synchronous XPC, no timeout), so every `container` command
+  hung [v: `sample`, `log show`]. This is the bridge reuse of apple/container#2051 (fixed in the
+  macOS 27.3 beta, not on 26.x); we reported it on #2275 and #2051. Recovery: `sudo killall -9
+  InternetSharing`. Mitigation: container 1.7.1-multiarch.3 carries #2357 (an anchor interface
+  pins each network's bridge) with our shutdown fixes (apple/container#2633).
 - **F-spike-fork-installer** — The fork's 1.7.1-multiarch.1 release has only an x86_64
   installer; upstream CI's integration job runs on arm64 runners, so it needs an arm64 or
   universal fork installer (B8) [v: `gh release view`].
+
+## B2 run (`conformance-harness`), Intel Mac, 2026-12-10
+
+socktainer `bf866f7` on container 1.7.1-multiarch.3 and containerization 0.60.0-multiarch.2.
+Results in `parity.md`.
+
+- **F-spike-pins-3** — Moving the pins to 1.7.1-multiarch.3 / 0.60.0-multiarch.2 needs no source
+  change; warm `make build` 5.5 min. With B1, startup logs "versions match: client
+  1.7.1-multiarch.3 == server 1.7.1-multiarch.3"; `docker version` shows `macOS/amd64`; a
+  `DOCKER_BUILDKIT=0` build with no `--platform` produces an `amd64` image [v: log, CLI,
+  `cli:build`].
+- **F-ci-steps-intel** — All six `ci_*` scenarios (the integration job's `docker` commands)
+  pass on Intel [v: `run.sh cli`]. Answers Q2: yes, apart from the installer (F-spike-fork-installer).
+- **F-dns-forwarder-arm64** — Containers cannot resolve each other by name or alias on Intel.
+  socktainer embeds its per-network DNS forwarder image from `socktainer/dns-forwarder` 0.2.0,
+  and that OCI archive has one manifest, `linux/arm64`; on amd64 every attempt to start the
+  forwarder fails with `unsupported platform ... amd64`, so the guest's resolver (the gateway)
+  answers NXDOMAIN [v: socktainer log, the archive's config blob]. Breaks `network_dns`,
+  Testcontainers network aliases and every Compose project whose services talk by name. An
+  architecture defect B1 missed: needs a multi-arch (or amd64) dns-forwarder release and a pin.
+- **F-start-fail-hang** — When a container's start fails, `docker run` and `docker start -a`
+  hang: socktainer returns 500 from `/start`, but the stdio it parked for the attach is never
+  closed, and the CLI ignores SIGTERM. A second `docker start` of the same container returns 0
+  although nothing runs. Seen with an arm64-only image on Intel (`--platform linux/arm64`: the
+  start fails with `Exec format error`, correctly, with no amd64 fallback) and with
+  `--network container:X` (F-spike-container-mode) [v: `cli:run_start_fails`, socktainer log].
+  Arch-neutral; offer upstream.
+- **F-harness-scope** — The Compose scenarios' healthchecks, `depends_on`, named volumes,
+  published ports, `build` and `down -v` work; only name resolution fails in them. Testcontainers
+  generic containers, exec, copy, logs, wait strategies and the postgres module pass [v: logs].
+

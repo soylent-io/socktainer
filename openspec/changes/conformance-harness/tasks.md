@@ -8,9 +8,9 @@
 
 ## 2. Runs
 
-- [ ] 2.1 Intel Mac: all suites against socktainer with B1; results in `reference/docker-engine/parity.md`
+- [x] 2.1 Intel Mac: all suites against socktainer with B1; results in `reference/docker-engine/parity.md`
 - [ ] 2.2 Apple silicon Mac: same (Q8) — not on this machine
 
 ## 3. Record
 
-- [ ] 3.1 Findings for the failures; rank them into B3–B7; answer Q7 in the README
+- [x] 3.1 Findings for the failures; rank them into B3–B7; answer Q7 in the README (new B2a first)

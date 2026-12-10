@@ -10,6 +10,6 @@
 
 ## 2. Checks (Intel Mac)
 
-- [ ] 2.1 socktainer starts with no version warning; `docker version` shows `macOS/amd64`
-- [ ] 2.2 `docker build` with no `--platform` builds `amd64`
-- [ ] 2.3 B0's CLI scenarios rerun; no regressions
+- [x] 2.1 socktainer starts with no version warning; `docker version` shows `macOS/amd64` (F-spike-pins-3)
+- [x] 2.2 `docker build` with no `--platform` builds `amd64` (`cli:build`)
+- [x] 2.3 B0's CLI scenarios rerun; no regressions (`parity.md`); missed: the DNS forwarder image (F-dns-forwarder-arm64, B2a)

@@ -6,7 +6,7 @@ context: |
   client library (ContainerAPIClient over XPC to container-apiserver). Each
   Docker container is one Apple container, i.e. one Virtualization.framework
   VM. On Intel Macs it runs on the soylent-io forks: `../container`
-  (1.7.1-multiarch.1) and `../containerization` (0.59.0-multiarch.1), whose
+  (1.7.1-multiarch.3) and `../containerization` (0.60.0-multiarch.2), whose
   Intel plan is in `../containerization/openspec/reference/intel-host/`.
 
   The work is done in the blocks of openspec/reference/docker-engine/README.md;
