@@ -18,10 +18,11 @@ public func stripSubnetFromIP(_ ipAddress: String?) -> String? {
 /// Utility for checking Apple Container daemon version compatibility
 public struct AppleContainerVersionCheck {
 
-    /// Extracts a semantic version (e.g., 0.6.0) from a longer version string
+    /// Extracts a semantic version with an optional pre-release (e.g. 0.6.0, 1.7.1-multiarch.1)
+    /// from a longer version string
     static func extractSemver(from text: String) -> String? {
-        // Look for the first occurrence of X.Y.Z
-        let pattern = "\\b\\d+\\.\\d+\\.\\d+\\b"
+        // Look for the first occurrence of X.Y.Z[-pre]
+        let pattern = "\\b\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?\\b"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let range = NSRange(location: 0, length: text.utf16.count)
         guard let match = regex.firstMatch(in: text, options: [], range: range) else { return nil }
@@ -59,14 +60,17 @@ public struct AppleContainerVersionCheck {
         }
     }
 
-    static func checkCompatibility(fetchAPIServerVersion: @Sendable () async throws -> String) async throws {
+    static func checkCompatibility(
+        requiredVersion requiredVersionFull: String = getAppleContainerVersion(),
+        fetchAPIServerVersion: @Sendable () async throws -> String
+    ) async throws {
         do {
             // Attempt to get version from Apple Container daemon
             let serverVersionFull = try await fetchAPIServerVersion()
             let serverVersion = extractSemver(from: serverVersionFull) ?? serverVersionFull
 
             // Check if client and server versions are compatible
-            let requiredVersion = getAppleContainerVersion()
+            let requiredVersion = extractSemver(from: requiredVersionFull) ?? requiredVersionFull
             if requiredVersion != serverVersion {
                 throw VersionCheckError.incompatibleVersion(detected: serverVersion, expected: requiredVersion)
             }

@@ -82,11 +82,35 @@ struct AppleContainerVersionCheckTests {
         #expect(error == .versionDetectionFailed("XPC connection interrupted"))
     }
 
+    @Test("a pre-release version matches only the same pre-release")
+    func preReleaseVersion() async throws {
+        try await AppleContainerVersionCheck.checkCompatibility(requiredVersion: "1.7.1-multiarch.1") {
+            "1.7.1-multiarch.1 (build: release, commit: 8a685ea)"
+        }
+        let error = await capturedError(requiredVersion: "1.7.1-multiarch.1") { "1.7.1 (build: release)" }
+        #expect(error == .incompatibleVersion(detected: "1.7.1", expected: "1.7.1-multiarch.1"))
+    }
+
+    @Test("a release version still matches the same release")
+    func releaseVersion() async throws {
+        try await AppleContainerVersionCheck.checkCompatibility(requiredVersion: "1.7.1") { "1.7.1" }
+    }
+
+    @Test("extracts X.Y.Z with an optional pre-release")
+    func extractSemver() {
+        #expect(AppleContainerVersionCheck.extractSemver(from: "apiserver version 99.0.0") == "99.0.0")
+        #expect(AppleContainerVersionCheck.extractSemver(from: "1.7.1-multiarch.1 (build)") == "1.7.1-multiarch.1")
+        #expect(AppleContainerVersionCheck.extractSemver(from: "version 0.6.0-rc.2, commit x") == "0.6.0-rc.2")
+        #expect(AppleContainerVersionCheck.extractSemver(from: "no version") == nil)
+    }
+
     private func capturedError(
+        requiredVersion: String = getAppleContainerVersion(),
         fetchAPIServerVersion: @escaping @Sendable () async throws -> String
     ) async -> AppleContainerVersionCheck.VersionCheckError? {
         do {
             try await AppleContainerVersionCheck.checkCompatibility(
+                requiredVersion: requiredVersion,
                 fetchAPIServerVersion: fetchAPIServerVersion
             )
             Issue.record("Expected compatibility check to fail")
