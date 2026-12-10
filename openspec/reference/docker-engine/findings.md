@@ -164,13 +164,17 @@ Results in `parity.md`.
   answers NXDOMAIN [v: socktainer log, the archive's config blob]. Breaks `network_dns`,
   Testcontainers network aliases and every Compose project whose services talk by name. An
   architecture defect B1 missed: needs a multi-arch (or amd64) dns-forwarder release and a pin.
-- **F-start-fail-hang** — When a container's start fails, `docker run` and `docker start -a`
-  hang: socktainer returns 500 from `/start`, but the stdio it parked for the attach is never
-  closed, and the CLI ignores SIGTERM. A second `docker start` of the same container returns 0
-  although nothing runs. Seen with an arm64-only image on Intel (`--platform linux/arm64`: the
-  start fails with `Exec format error`, correctly, with no amd64 fallback) and with
-  `--network container:X` (F-spike-container-mode) [v: `cli:run_start_fails`, socktainer log].
-  Arch-neutral; offer upstream.
+- **F-start-fail-hang** — `docker run --rm` hangs when the container's start fails. The CLI then
+  waits for `/wait?condition=removed`, because Docker Engine removes an `AutoRemove` container
+  whose start failed. socktainer passes `autoRemove` to Apple container, which removes a
+  container only when a started one exits, so a container whose start failed stays `Exited` and
+  the wait never returns. Without `--rm`, `docker run` exits 125 with the start error in 3 s.
+  `docker start -a` of such a container hangs the same way, and the CLI ignores SIGTERM and
+  SIGQUIT because it forwards them to the container (`/kill`). Seen with an arm64-only image on
+  Intel (the start fails with `Exec format error`, correctly, with no amd64 fallback) and with
+  `--network container:X` (F-spike-container-mode) [v: `cli:run_start_fails`, runs with and
+  without `--rm`, socktainer log]. Fix in socktainer: delete an auto-remove container when
+  `/start` fails. Arch-neutral; offer upstream.
 - **F-harness-scope** — The Compose scenarios' healthchecks, `depends_on`, named volumes,
   published ports, `build` and `down -v` work; only name resolution fails in them. Testcontainers
   generic containers, exec, copy, logs, wait strategies and the postgres module pass [v: logs].
