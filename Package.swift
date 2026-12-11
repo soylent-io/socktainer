@@ -33,7 +33,7 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.7.1"),
         .package(url: "https://github.com/mw99/DataCompression.git", from: "3.9.0"),
         .package(url: "https://github.com/facebook/zstd.git", exact: "1.5.7"),
-        .package(url: "https://github.com/socktainer/dns-forwarder.git", exact: "0.2.0"),
+        .package(url: "https://github.com/soylent-io/dns-forwarder.git", exact: "0.2.0-multiarch.1"),
     ],
     targets: [
         .executableTarget(

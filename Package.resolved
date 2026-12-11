@@ -1,5 +1,5 @@
 {
-  "originHash" : "e1d9108d22644cadd191b31be7ec693da8a287fddce4b12bcd28b9495cb7d468",
+  "originHash" : "01426fc38f91433034c5faecb08f010254d8224fbd1993d35ae0f98a2b2d50ea",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -58,10 +58,10 @@
     {
       "identity" : "dns-forwarder",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/socktainer/dns-forwarder.git",
+      "location" : "https://github.com/soylent-io/dns-forwarder.git",
       "state" : {
-        "revision" : "07a861b754bcc6e7b749d149178054d215941faa",
-        "version" : "0.2.0"
+        "revision" : "5a60b7e87fd390b83b4aba0879c7b1eb7280819f",
+        "version" : "0.2.0-multiarch.1"
       }
     },
     {
