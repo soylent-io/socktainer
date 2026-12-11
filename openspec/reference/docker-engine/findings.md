@@ -163,7 +163,8 @@ Results in `parity.md`.
   forwarder fails with `unsupported platform ... amd64`, so the guest's resolver (the gateway)
   answers NXDOMAIN [v: socktainer log, the archive's config blob]. Breaks `network_dns`,
   Testcontainers network aliases and every Compose project whose services talk by name. An
-  architecture defect B1 missed: needs a multi-arch (or amd64) dns-forwarder release and a pin.
+  architecture defect B1 missed. Fixed in B2a: `soylent-io/dns-forwarder` 0.2.0-multiarch.1 ships
+  an image index for arm64 and amd64 (socktainer/dns-forwarder#3); all five scenarios pass.
 - **F-start-fail-hang** — `docker run --rm` hangs when the container's start fails. The CLI then
   waits for `/wait?condition=removed`, because Docker Engine removes an `AutoRemove` container
   whose start failed. socktainer passes `autoRemove` to Apple container, which removes a

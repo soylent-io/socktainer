@@ -4,14 +4,14 @@ What real Docker clients do against socktainer, from `scripts/conformance/run.sh
 scenario; the cause names a finding. Extends upstream socktainer #14 (endpoint list) with
 client results.
 
-## Intel Mac, 2026-12-10
+## Intel Mac, 2026-12-11
 
-socktainer `engine-spike` (`bf866f7`, debug) on container 1.7.1-multiarch.3 and
-containerization 0.60.0-multiarch.2; MacBookPro16,2, macOS 26.7.3; docker CLI 29.8.2, Compose
+socktainer `engine-spike` (debug, with B2a: dns-forwarder 0.2.0-multiarch.1) on container
+1.7.1-multiarch.3 and containerization 0.60.0-multiarch.2; MacBookPro16,2, macOS 26.7.3; docker CLI 29.8.2, Compose
 v5.5.0, testcontainers-go v0.45.0.
 
-Totals: 23 pass, 13 fail of 36 scenarios. Five failures are one defect (F-dns-forwarder-arm64),
-one is F-start-fail-hang, seven are known gaps.
+Totals: 28 pass, 8 fail of 36 scenarios. One failure is F-start-fail-hang, seven are known gaps.
+Before B2a (2026-12-10) five more failed on F-dns-forwarder-arm64.
 
 | Suite | Scenario | Result | Cause |
 |---|---|---|---|
@@ -31,11 +31,11 @@ one is F-start-fail-hang, seven are known gaps.
 | cli | volume_mount | PASS | |
 | cli | bind_mount | PASS | |
 | cli | build | PASS | `DOCKER_BUILDKIT=0`; image is `amd64` |
-| cli | inspect_ps_labels | PASS | rerun after a harness fix |
+| cli | inspect_ps_labels | PASS | |
 | cli | restart_kill | PASS | |
 | cli | wait | PASS | |
 | cli | stats | PASS | |
-| cli | network_dns | FAIL | F-dns-forwarder-arm64 |
+| cli | network_dns | PASS | B2a |
 | cli | buildx_default | FAIL | F-spike-buildx |
 | cli | network_container_mode | FAIL | F-spike-container-mode (times out; the harness kills it) |
 | cli | run_start_fails | FAIL | F-start-fail-hang (arm64-only image: start fails correctly, `docker run` hangs) |
@@ -44,17 +44,16 @@ one is F-start-fail-hang, seven are known gaps.
 | cli | commit | FAIL | not implemented (B3, F-container-commit) |
 | cli | rename | FAIL | only never-started containers |
 | cli | static_ip | FAIL | F-static-ip (B5) |
-| compose | web_db | FAIL | F-dns-forwarder-arm64 (`web` cannot reach `db`) |
-| compose | build_depends | FAIL | F-dns-forwarder-arm64 (`bad address 'app:8000'`) |
-| compose | restart_service | FAIL | F-dns-forwarder-arm64 |
+| compose | web_db | PASS | B2a |
+| compose | build_depends | PASS | B2a |
+| compose | restart_service | PASS | B2a |
 | testcontainers-go | generic_port | PASS | |
 | testcontainers-go | exec_logs_copy | PASS | |
 | testcontainers-go | postgres_module | PASS | |
-| testcontainers-go | network_alias | FAIL | F-dns-forwarder-arm64 |
+| testcontainers-go | network_alias | PASS | B2a |
 
 The Compose scenarios also exercise healthchecks, `depends_on`, named volumes, published
-ports, `build` and `down -v`. Those parts worked (the healthy `db`, the built image, the
-removed volume); only name resolution failed.
+ports, `build` and `down -v`.
 
 ## Apple silicon
 

@@ -43,7 +43,7 @@ Marks: **[v]** checked, with how; **[i]** inferred; **[?]** to check.
 | B0 | Spike: build socktainer against the soylent-io forks on the Intel Mac; run `make test` and the CI integration steps; `docker run`, `exec`, `logs`, `build`, a two-service Compose project. Answers Q1, Q2 | socktainer | — | [`engine-spike`](../../changes/archive/2026-12-10-engine-spike/) |
 | B1 | Host architecture: dependency switch to the forks (D-deps), host arch instead of `arm64` in `/version`, `/build` and the builder (F-arm64-hardcoded), no Rosetta fallback on x86_64 (F-rosetta-fallback), version check accepts the fork | socktainer | B0 | [`host-arch`](../../changes/archive/2026-12-10-host-arch/) |
 | B2 | Conformance harness: docker CLI scenarios, Compose sample projects, Testcontainers (Go, Java) against the socket; run on both hosts; a parity table that extends upstream #14 with client results (Q7) | socktainer | B1 | [`conformance-harness`](../../changes/conformance-harness/) |
-| B2a | DNS forwarder on amd64: a multi-arch `dns-forwarder` image and the pin, so containers resolve each other by name on Intel (F-dns-forwarder-arm64); unblocks Compose and Testcontainers networks | socktainer, dns-forwarder | B2 | — |
+| B2a | DNS forwarder on amd64: a multi-arch `dns-forwarder` image and the pin, so containers resolve each other by name on Intel (F-dns-forwarder-arm64); unblocks Compose and Testcontainers networks | socktainer, dns-forwarder | B2 | [`dns-forwarder-amd64`](../../changes/archive/2026-12-11-dns-forwarder-amd64/) |
 | B3 | Missing endpoints that the forks can back: `/commit` on `container commit` (F-container-commit), `/containers/{id}/top` via exec in the guest, `pause`/`unpause` on VM pause (F-vm-pause, Q5) | socktainer, container | B2 | — |
 | B4 | Shared namespaces: `--network container:X`, `--pid container:X`, `--ipc container:X`, Compose `network_mode: service:X` as several containers in one VM (`LinuxPod`, F-linuxpod), exposed through container's apiserver (Q4) | container, socktainer | B2 | — |
 | B5 | Networking gaps: static IPs (`--ip`, IPAM) via an address request in container's network plugin (F-static-ip); `network connect` after create stays a no-op unless VZ gains NIC hotplug (F-network-connect) | container, socktainer | B2 | — |
@@ -57,7 +57,7 @@ Why this order:
 - **B0 first.** Nothing has run socktainer on Intel or against the forks; the spike sizes B1.
 - **B1 before B2.** The harness has to run on the development Mac, which is Intel.
 - **B2 before B3–B7.** The gaps are ranked by what real clients hit, not by the endpoint list.
-- **B2a next.** B2's run (`parity.md`) shows one defect behind five of twelve failures, including
+- **B2a next (done).** B2's run (`parity.md`) shows one defect behind five of twelve failures, including
   every Compose project: service-name DNS is down on Intel (F-dns-forwarder-arm64).
 - **Then by client impact:** `docker build` without an image (F-spike-buildx, add to B3) and
   `docker run` hanging after any failed start (F-start-fail-hang, add to B3; arch-neutral, offer
