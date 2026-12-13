@@ -31,4 +31,4 @@ Repository: socktainer. Offered upstream as is (arch-neutral).
 
 - socktainer: `scripts/conformance/`, docs. No change to the daemon.
 - Java Testcontainers: no Maven or Gradle on the Intel Mac; left for a later run (Q7).
-- Apple silicon run: needs Q8's machine.
+- Apple silicon run: skipped (Q8).

@@ -57,4 +57,4 @@ ports, `build` and `down -v`.
 
 ## Apple silicon
 
-Not run (Q8).
+Not run: skipped (Q8).
