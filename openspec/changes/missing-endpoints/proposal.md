@@ -8,9 +8,7 @@ forks can back, ranked by B2's run (`parity.md`). `commit` landed separately (so
 - socktainer: an `AutoRemove` container whose start failed is removed, as Docker does, so
   `docker run --rm` no longer hangs (F-start-fail-hang). Arch-neutral; upstream PR.
 - socktainer: `GET /containers/{id}/top` runs `ps` in the guest. Upstream PR.
-- socktainer: `docker rename` of a stopped container that ran keeps its filesystem (the rootfs
-  is cloned into the new bundle and passed as `rootFsOverride`). Upstream PR. A running
-  container still cannot be renamed: container identifies a container by its name (M3).
+- `docker rename` stays limited to containers that never started (M3).
 - container, containerization (forks, the "apple container" session): VM pause and resume
   through the apiserver; socktainer `pause`/`unpause` and `State.Paused` on top (F-vm-pause, Q5).
 - `docker build` through buildx: no daemon-only fix (M4); documented workaround.

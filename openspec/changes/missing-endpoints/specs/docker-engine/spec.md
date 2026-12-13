@@ -28,11 +28,3 @@ socktainer SHALL pause and unpause a running container.
 - **WHEN** the client pauses a running container
 - **THEN** inspect reports status `paused`, and after unpause the container runs on
 
-### Requirement: Rename keeps a stopped container's filesystem
-
-Renaming a stopped container SHALL keep the files it wrote.
-
-#### Scenario: rename after a run
-
-- **WHEN** a container wrote a file, stopped, and is renamed
-- **THEN** the container under the new name starts with the file in place
