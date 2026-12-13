@@ -176,6 +176,7 @@ Results in `parity.md`.
   `--network container:X` (F-spike-container-mode) [v: `cli:run_start_fails`, runs with and
   without `--rm`, socktainer log]. Fix in socktainer: delete an auto-remove container when
   `/start` fails. Arch-neutral; offer upstream.
+  Fixed in B3: `/start` removes an `--rm` container whose start failed (`run_start_fails` passes).
 - **F-harness-scope** — The Compose scenarios' healthchecks, `depends_on`, named volumes,
   published ports, `build` and `down -v` work; only name resolution fails in them. Testcontainers
   generic containers, exec, copy, logs, wait strategies and the postgres module pass [v: logs].

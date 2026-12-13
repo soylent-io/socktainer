@@ -1,7 +1,7 @@
 ## 1. socktainer (upstream PRs)
 
-- [ ] 1.1 Remove an `AutoRemove` container whose start failed (M1)
-- [ ] 1.2 `GET /containers/{id}/top` (M2)
+- [x] 1.1 Remove an `AutoRemove` container whose start failed (M1)
+- [x] 1.2 `GET /containers/{id}/top` (M2)
 - [x] 1.3 Rename of a container that ran: dropped (M3)
 - [ ] 1.4 buildx workaround in the README (M4)
 

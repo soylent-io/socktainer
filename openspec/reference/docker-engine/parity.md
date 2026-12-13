@@ -4,6 +4,12 @@ What real Docker clients do against socktainer, from `scripts/conformance/run.sh
 scenario; the cause names a finding. Extends upstream socktainer #14 (endpoint list) with
 client results.
 
+## Intel Mac, 2026-12-13 (B3)
+
+Same setup on `apple-container` with the B3 `--rm` fix and `top`: 31 pass, 5 fail.
+`run_start_fails` and `top` now pass; the five failures are the known gaps `buildx_default`,
+`network_container_mode` (B4), `pause` (B3 forks), `rename` (M3) and `static_ip` (B5).
+
 ## Intel Mac, 2026-12-11
 
 socktainer `engine-spike` (debug, with B2a: dns-forwarder 0.2.0-multiarch.1) on container
