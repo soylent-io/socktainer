@@ -126,6 +126,22 @@ struct ContainerStartFailureAutoRemoveTests {
         #expect(ContainerStartRoute.startFailureExitCode(Failure(description: message)) == code)
     }
 
+    @Test(
+        "a missing executable gets wording the docker CLI maps to exit 127",
+        arguments: [
+            (
+                "vmexec error: \"failed to find target executable /nope\"",
+                "Failed to start container: vmexec error: \"failed to find target executable /nope\": executable file not found"
+            ),
+            ("exec: \"nope\": executable file not found in $PATH", "Failed to start container: exec: \"nope\": executable file not found in $PATH"),
+            ("stat /nope: no such file or directory", "Failed to start container: stat /nope: no such file or directory"),
+            ("Exec format error", "Failed to start container: Exec format error"),
+        ])
+    func reasons(message: String, reason: String) {
+        struct Failure: Error, CustomStringConvertible { let description: String }
+        #expect(ContainerStartRoute.startFailureReason(Failure(description: message)) == reason)
+    }
+
     @Test("a container without --rm is kept after a failed start")
     func keepsOtherContainers() async throws {
         let container = try snapshot("keep-start-fails")

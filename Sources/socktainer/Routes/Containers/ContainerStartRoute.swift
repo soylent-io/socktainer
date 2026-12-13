@@ -79,7 +79,7 @@ extension ContainerStartRoute {
                     if let container = preStartSnapshot {
                         await ContainerStartRoute.removeAfterFailedStart(container: container, error: error, client: client, req: req)
                     }
-                    throw Abort(.internalServerError, reason: "Failed to start container: \(error)")
+                    throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error))
                 }
                 req.logger.debug("Container \(id) was already running or bootstrapped")
                 // Started by whoever won the race — the attach path — so join its run.
@@ -508,6 +508,17 @@ extension ContainerStartRoute {
         if missing.contains(where: message.contains) { return 127 }
         if message.contains("permission denied") { return 126 }
         return 255
+    }
+
+    /// The start error as the daemon reports it. The docker CLI exits 127 only when the message
+    /// says "executable file not found" or "no such file or directory", so add that wording.
+    static func startFailureReason(_ error: any Error) -> String {
+        let reason = "Failed to start container: \(error)"
+        let lowered = reason.lowercased()
+        guard startFailureExitCode(error) == 127,
+            !["executable file not found", "no such file or directory"].contains(where: lowered.contains)
+        else { return reason }
+        return reason + ": executable file not found"
     }
 
     /// Refreshes `ContainerInfoCache` (when `refreshCache` is true) and arms `observeExit`
