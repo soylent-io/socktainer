@@ -1,0 +1,16 @@
+## 1. socktainer (upstream PRs)
+
+- [ ] 1.1 Remove an `AutoRemove` container whose start failed (M1)
+- [ ] 1.2 `GET /containers/{id}/top` (M2)
+- [ ] 1.3 Rename a stopped container that ran (M3)
+- [ ] 1.4 buildx workaround in the README (M4)
+
+## 2. Pause (forks)
+
+- [ ] 2.1 containerization `LinuxContainer.pause()`/`resume()`; container `RuntimeStatus.paused`, routes, client (apple container session)
+- [ ] 2.2 Q5: exec, logs, stats and wait work after a 30 s pause
+- [ ] 2.3 socktainer pin; `POST /containers/{id}/pause`, `/unpause`; inspect `Paused`, `Status: paused`; events
+
+## 3. Record
+
+- [ ] 3.1 Intel Mac: conformance run; `parity.md`, findings
