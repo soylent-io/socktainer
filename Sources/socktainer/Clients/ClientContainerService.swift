@@ -100,6 +100,8 @@ protocol ClientContainerProtocol: Sendable {
     func stop(id: String, signal: String?, timeout: Int?) async throws
     func restart(id: String, signal: String?, timeout: Int?) async throws
     func kill(id: String, signal: String?) async throws
+    func pause(id: String) async throws
+    func unpause(id: String) async throws
     func delete(id: String) async throws
     func rename(id: String, newName: String) async throws
     func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait
@@ -109,6 +111,9 @@ protocol ClientContainerProtocol: Sendable {
 enum ClientContainerError: Error {
     case notFound(id: String)
     case notRunning(id: String)
+    case paused(id: String)
+    case notPaused(id: String)
+    case alreadyPaused(id: String)
     case ambiguousId(reference: String, matches: [String])
     case unsupportedCondition(ContainerWaitCondition)
     case invalidName(String)
@@ -151,7 +156,7 @@ struct ClientContainerService: ClientContainerProtocol {
     /// The `list(showAll:filters:)` result for `allContainers`, DNS sidecars already removed.
     static func listing(_ allContainers: [ContainerSnapshot], showAll: Bool, filters: [String: [String]]) -> [ContainerSnapshot] {
         let visible = withoutPluginContainers(allContainers, unlessLabelFilters: filters["label"])
-        let running = showAll ? visible : visible.filter { $0.status == .running }
+        let running = showAll ? visible : visible.filter { $0.status.isActive }
         return applyFilters(running, filters: filters, allContainers: allContainers)
     }
 
@@ -342,6 +347,7 @@ struct ClientContainerService: ClientContainerProtocol {
     }
 
     func enforceContainerRunning(container: ContainerSnapshot) throws {
+        if container.status == .paused { throw ClientContainerError.paused(id: container.id) }
         guard container.status == .running else {
             throw ClientContainerError.notRunning(id: container.id)
         }
@@ -361,6 +367,9 @@ struct ClientContainerService: ClientContainerProtocol {
 
         if container.status == .running {
             return
+        }
+        if container.status == .paused {
+            throw ClientContainerError.paused(id: container.id)
         }
 
         try await VMLifecycleAdmission.shared.withSlot {
@@ -513,7 +522,7 @@ struct ClientContainerService: ClientContainerProtocol {
             hexId: hexId,
             record: {
                 try? await RestartPolicyOverrideStore.shared.recordStopIntent(
-                    id: hexId, hasStarted: container.status == .running || container.status == .stopping)
+                    id: hexId, hasStarted: container.status.isActive || container.status == .stopping)
                 // Mark before the runtime call: a stop that throws because the VM
                 // already died on its own still suppresses auto-restart for that exit.
                 await ContainerRestartState.shared.markExplicitlyStopped(id: container.id)
@@ -540,11 +549,12 @@ struct ClientContainerService: ClientContainerProtocol {
             throw ClientContainerError.notFound(id: id)
         }
 
-        guard container.status == .running else {
+        guard container.status.isActive else {
             throw ClientContainerError.notRunning(id: container.id)
         }
 
         let signal = signal ?? "SIGKILL"
+        try Self.checkKillable(container, signal: signal)
         let hexId = DockerContainerID.hexId(for: container)
 
         try await LifecycleIntent.run(
@@ -562,12 +572,73 @@ struct ClientContainerService: ClientContainerProtocol {
         )
     }
 
+    func pause(id: String) async throws {
+        guard let container = try await getContainer(id: id) else {
+            throw ClientContainerError.notFound(id: id)
+        }
+        try Self.checkPausable(container, pause: true)
+        // Flush first: a paused guest cannot, and commit, export and cp read its rootfs from the host.
+        let sync = await ClientArchiveService.guardedFlush(container) {
+            try await ClientArchiveService.syncGuest(container: container)
+        }
+        if case .flushed? = sync {
+        } else {
+            Logger(label: "socktainer.pause").warning(
+                "Guest sync before pause did not finish for \(container.id); commit, export and cp may miss its latest writes until it is unpaused")
+        }
+        do {
+            try await containerClient.withClient { try await $0.pause(id: container.id) }
+        } catch let error as ContainerizationError where error.code == .invalidState {
+            // Paused or stopped by another client meanwhile.
+            if try await getContainer(id: id)?.status == .paused { throw ClientContainerError.alreadyPaused(id: container.id) }
+            throw ClientContainerError.notRunning(id: container.id)
+        } catch let error as ContainerizationError where error.code == .notFound {
+            throw ClientContainerError.notFound(id: id)  // removed meanwhile
+        }
+    }
+
+    func unpause(id: String) async throws {
+        guard let container = try await getContainer(id: id) else {
+            throw ClientContainerError.notFound(id: id)
+        }
+        try Self.checkPausable(container, pause: false)
+        do {
+            try await containerClient.withClient { try await $0.resume(id: container.id) }
+        } catch let error as ContainerizationError where error.code == .invalidState {
+            throw ClientContainerError.notPaused(id: container.id)  // resumed or stopped meanwhile
+        } catch let error as ContainerizationError where error.code == .notFound {
+            throw ClientContainerError.notFound(id: id)  // removed meanwhile
+        }
+    }
+
+    /// The runtime resumes a paused VM to signal it. moby resumes it for any signal unless
+    /// the container has its own stop signal; then only for that one or SIGKILL, and it
+    /// queues other signals in the frozen task. That last case is refused instead.
+    static func checkKillable(_ container: ContainerSnapshot, signal: String) throws {
+        // An unparsable signal is left to the runtime to reject.
+        guard container.status == .paused, let number = try? parseSignal(signal),
+            let configured = container.configuration.stopSignal ?? CommitImageConfig.CreateRecord.read(container)?.ImageStopSignal,
+            let stop = try? parseSignal(configured)
+        else { return }
+        guard number == SIGKILL || number == stop else { throw ClientContainerError.paused(id: container.id) }
+    }
+
+    /// Only a running container can be paused, and only a paused one unpaused.
+    static func checkPausable(_ container: ContainerSnapshot, pause: Bool) throws {
+        switch (container.status, pause) {
+        case (.running, true), (.paused, false): return
+        case (.paused, true): throw ClientContainerError.alreadyPaused(id: container.id)
+        case (_, true): throw ClientContainerError.notRunning(id: container.id)
+        case (_, false): throw ClientContainerError.notPaused(id: container.id)
+        }
+    }
+
     func restart(id: String, signal: String?, timeout: Int?) async throws {
         guard let container = try await getContainer(id: id) else {
             throw ClientContainerError.notFound(id: id)
         }
 
-        let wasRunning = container.status == .running
+        let wasRunning = container.status.isActive
         if wasRunning {
             await ContainerRestartState.shared.markExplicitlyStopped(id: container.id)
         }

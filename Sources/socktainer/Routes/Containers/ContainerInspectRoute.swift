@@ -43,10 +43,15 @@ extension ContainerInspectRoute {
         // uniquingKeysWith rather than uniqueKeysWithValues: nothing in Attachment's array-based
         // storage guarantees distinct .network names, and a duplicate would otherwise trap.
         let aliasesByNetwork = container.configuration.endpointAliasesByNetwork(dnsDomain: dnsDomain)
+        let ipamByNetwork = container.configuration.endpointIPAMByNetwork()
         if !container.networks.isEmpty {
             return Dictionary(
                 container.networks.map { attachment in
-                    (attachment.network, ContainerEndpointSettings.live(attachment, aliases: aliasesByNetwork[attachment.network]))
+                    (
+                        attachment.network,
+                        ContainerEndpointSettings.live(
+                            attachment, aliases: aliasesByNetwork[attachment.network], ipam: ipamByNetwork[attachment.network])
+                    )
                 },
                 uniquingKeysWith: { first, _ in first }
             )
@@ -59,7 +64,8 @@ extension ContainerInspectRoute {
                         networkID: attachment.network,
                         aliases: attachment.options.aliases.map {
                             NetworkAliasDNS.unqualify($0, network: attachment.network, dnsDomain: dnsDomain)
-                        }
+                        },
+                        ipam: ContainerIPAMConfig(requested: attachment.options)
                     )
                 )
             },
@@ -206,8 +212,8 @@ extension ContainerInspectRoute {
 
             let containerState: ContainerState = ContainerState(
                 Status: isPendingRestart ? "restarting" : container.mobyState,
-                Running: container.status == .running,
-                Paused: false,  // Apple containers don't have a paused state like Docker
+                Running: container.status.isActive,
+                Paused: container.status == .paused,
                 Restarting: isPendingRestart,
                 OOMKilled: false,
                 Dead: container.status == .stopped && !isPendingRestart && !container.hasNeverStarted,

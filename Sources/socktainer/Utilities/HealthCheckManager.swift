@@ -43,6 +43,10 @@ actor HealthCheckManager {
     static let minimumTimeoutNs: UInt64 = 1_000_000_000
 
     private var statuses: [String: ContainerHealth] = [:]
+    /// Counts `/pause` calls per container: a probe that fails while one happened was the
+    /// frozen VM's timeout, not the container's health. Probes of a paused container are
+    /// skipped (`pausedProbe`) and the status kept, as in moby.
+    private var pauses: [String: Int] = [:]
     private var tasks: [String: Task<Void, Never>] = [:]
     private var logs: [String: [HealthLogEntry]] = [:]  // ring buffer, max 5 entries per container
     private let log = Logger(label: "socktainer.healthcheck")
@@ -76,6 +80,7 @@ actor HealthCheckManager {
         guard Self.parseTest(config.Test) != nil else { return }
         guard tasks[containerId] == nil else { return }
         statuses[containerId] = ContainerHealth(Status: "starting", FailingStreak: 0, Log: [])
+        pauses.removeValue(forKey: containerId)
         let task = Task { [self] in
             await self.runLoop(containerId: containerId, config: config)
         }
@@ -88,6 +93,7 @@ actor HealthCheckManager {
         tasks.removeValue(forKey: containerId)?.cancel()
         statuses.removeValue(forKey: containerId)
         logs.removeValue(forKey: containerId)
+        pauses.removeValue(forKey: containerId)
     }
 
     /// Parses Docker's `Test` field into a runnable command vector.
@@ -133,6 +139,10 @@ actor HealthCheckManager {
         }
     }
 
+    func setPaused(_ paused: Bool, containerId: String) {
+        if paused { pauses[containerId, default: 0] += 1 }
+    }
+
     private func isActive(id: String) -> Bool {
         tasks[id] != nil
     }
@@ -158,11 +168,18 @@ actor HealthCheckManager {
         while !Task.isCancelled {
             guard isActive(id: containerId) else { return }
 
+            let pausesBefore = pauses[containerId, default: 0]
             let start = Date()
             let exitCode = await runCheck(containerId: containerId, config: config, timeoutNs: timeoutNs)
             let end = Date()
 
             guard !Task.isCancelled else { return }
+            let pausedMeanwhile = pauses[containerId, default: 0] != pausesBefore
+            if exitCode == Self.pausedProbe || (pausedMeanwhile && exitCode != 0) {
+                let stillStarting = startDeadline.map { Date() < $0 } ?? false
+                try? await Task.sleep(nanoseconds: stillStarting ? startIntervalNs : intervalNs)
+                continue
+            }
 
             let entry = HealthLogEntry(
                 Start: Self.formatISO8601(start),
@@ -270,7 +287,7 @@ actor HealthCheckManager {
             probe = try await start()
         } catch {
             inFlight.end(containerId)
-            return 1
+            return error is ProbeSkipped ? pausedProbe : 1
         }
         return await waitForProbe(
             timeoutNs: timeoutNs,
@@ -282,12 +299,30 @@ actor HealthCheckManager {
         )
     }
 
+    /// A probe's result for a paused container: no check ran.
+    static let pausedProbe = Int32.min
+
+    /// Thrown by a probe's start for a paused container.
+    struct ProbeSkipped: Error {}
+
     /// Runs `cmd` inside the container via `createProcess`, with a timeout race.
-    /// Returns the exit code, or 1 on any failure.
+    /// Returns the exit code, `pausedProbe`, or 1 on any failure.
     static let execProbe: HealthProbe = { containerId, cmd, timeoutNs in
+        let started = ContinuousClock.now
+        let code = await execProbeOnce(containerId: containerId, cmd: cmd, timeoutNs: timeoutNs)
+        // A probe that timed out because another client paused the VM says nothing about health.
+        guard code != 0, ContinuousClock.now - started >= .nanoseconds(timeoutNs),
+            (try? await ContainerClient().get(id: containerId))?.status == .paused
+        else { return code }
+        return pausedProbe
+    }
+
+    private static func execProbeOnce(containerId: String, cmd: [String], timeoutNs: UInt64) async -> Int32 {
         await runProbe(containerId: containerId, timeoutNs: timeoutNs, inFlight: probesInFlight) {
             let containerClient = ContainerClient()
             let container = try await containerClient.get(id: containerId)
+            // Paused by any client, not only `/pause`: an exec would time out in the frozen VM.
+            if container.status == .paused { throw ProbeSkipped() }
 
             let processConfig = probeProcessConfiguration(base: container.configuration.initProcess, cmd: cmd)
             let processId = "hc-\(UUID().uuidString.lowercased())"

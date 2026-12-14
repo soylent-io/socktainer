@@ -110,7 +110,7 @@ extension CommitRoute {
         let needsSource = CommitImageConfig.needsSourceImage(container)
         async let source = needsSource ? sourceImage(container) : nil
 
-        // `pause` is ignored: Apple Container cannot pause, so a running guest is flushed instead.
+        // `pause` is ignored: a running guest is flushed instead (a paused one was flushed by /pause).
         let tarPath: URL
         do {
             tarPath = try await archiveClient.exportRootfs(container: container)

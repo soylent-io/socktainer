@@ -7,9 +7,9 @@
 
 ## 2. Pause (forks)
 
-- [ ] 2.1 containerization `LinuxContainer.pause()`/`resume()`; container `RuntimeStatus.paused`, routes, client (apple container session)
+- [x] 2.1 containerization `LinuxContainer.pause()`/`resume()`; container `RuntimeStatus.paused`, routes, client (apple container session)
 - [ ] 2.2 Q5: exec, logs, stats and wait work after a 30 s pause
-- [ ] 2.3 socktainer pin; `POST /containers/{id}/pause`, `/unpause`; inspect `Paused`, `Status: paused`; events
+- [x] 2.3 socktainer pin; `POST /containers/{id}/pause`, `/unpause`; inspect `Paused`, `Status: paused`; events
 
 ## 3. Record
 

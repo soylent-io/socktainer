@@ -102,6 +102,18 @@ struct AttachDetachEventTests {
         #expect(events.first?.Actor.ID == DockerContainerID.hexId(for: snapshot))
     }
 
+    @Test("log-path detach is broadcast for a paused container, which still runs")
+    func logDetachEmittedWhilePaused() async throws {
+        let snapshot = try makeContainerSnapshot(nativeId: "web", ip: "192.168.65.2", network: "bridge", labels: [:], status: .running)
+        let broadcaster = EventBroadcaster()
+        let stream = await broadcaster.stream()
+
+        await ContainerAttachRoute.broadcastLogDetach(container: snapshot, stream: true, currentStatus: .paused, broadcaster: broadcaster)
+
+        let events = await drainUntilSentinel(stream, broadcaster: broadcaster)
+        #expect(events.map(\.Action) == ["detach"])
+    }
+
     @Test("log-path detach is silent when the container already exited")
     func logDetachSilentWhenContainerExited() async throws {
         let snapshot = try makeContainerSnapshot(nativeId: "web", ip: "192.168.65.2", network: "bridge", labels: [:], status: .running)

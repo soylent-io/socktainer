@@ -19,7 +19,15 @@ struct ContainerStartQuery: Content {
 extension ContainerStartRoute {
     /// How many consecutive `getContainer` failures the unknown-exit observer tolerates
     /// before it stops polling (100ms apart) and leaves cleanup to the next lifecycle.
+    /// Successful probes back off to `unknownExitMaxProbeNs`.
     static let unknownExitProbeFailureLimit = 50
+    static let unknownExitFirstProbeNs: UInt64 = 100_000_000
+    static let unknownExitMaxProbeNs: UInt64 = 1_000_000_000
+
+    /// Doubles the unknown-exit probe interval up to `unknownExitMaxProbeNs`.
+    static func nextUnknownExitProbe(after interval: UInt64) -> UInt64 {
+        min(interval * 2, unknownExitMaxProbeNs)
+    }
 
     static func handler(client: ClientContainerProtocol) -> @Sendable (Request) async throws -> HTTPStatus {
         { req in
@@ -39,6 +47,11 @@ extension ContainerStartRoute {
             } catch ClientContainerError.ambiguousId(let reference, let matches) {
                 let matchList = matches.joined(separator: ", ")
                 throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matchList)")
+            }
+
+            // moby's wording; checked before any side effect.
+            if preStartSnapshot?.status == .paused {
+                throw Abort(.conflict, reason: "cannot start a paused container, try unpause instead")
             }
 
             let runEpoch: Int
@@ -70,6 +83,10 @@ extension ContainerStartRoute {
             } catch {
                 // Check if error indicates container is already running/bootstrapped
                 let errorMessage = error.localizedDescription
+                // Paused after the pre-check: the runtime's invalidState is not a running container.
+                if Self.isPausedError(error) {
+                    throw Abort(.conflict, reason: "cannot start a paused container, try unpause instead")
+                }
                 let isAlreadyRunning =
                     errorMessage.contains("booted") || errorMessage.contains("expected to be in created state") || errorMessage.contains("invalidState")
                     || errorMessage.contains("already running")
@@ -79,6 +96,7 @@ extension ContainerStartRoute {
                     if let container = preStartSnapshot {
                         await ContainerStartRoute.removeAfterFailedStart(container: container, error: error, client: client, req: req)
                     }
+                    if let abort = ContainerStartRoute.requestedAddressError(error, container: preStartSnapshot) { throw abort }
                     throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error))
                 }
                 req.logger.debug("Container \(id) was already running or bootstrapped")
@@ -257,17 +275,15 @@ extension ContainerStartRoute {
                 // stop, re-checking the generation each time so a newer lifecycle can take
                 // over without this observer fighting it. A probe that keeps erroring is
                 // not a stopped container, so an unreachable client eventually gives up
-                // rather than polling forever.
-                // A live container whose exit wait failed is probed every 100ms for as long
-                // as the run lasts. This is a rare fallback, but each tick is an XPC
-                // round-trip to the same daemon that just failed the wait, so the loop is
-                // bounded by the failure limit below instead of running indefinitely.
+                // rather than polling forever. A live (or paused) container is probed as
+                // long as the run lasts, backing off from 100ms to 1s while probes succeed.
                 var consecutiveProbeFailures = 0
+                var probeInterval = Self.unknownExitFirstProbeNs
                 while !confirmedStopped, consecutiveProbeFailures < Self.unknownExitProbeFailureLimit {
                     guard await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) else {
                         return
                     }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    try? await Task.sleep(nanoseconds: probeInterval)
                     guard await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) else {
                         return
                     }
@@ -275,8 +291,10 @@ extension ContainerStartRoute {
                         exitSnapshot = try await client.getContainer(id: nativeId)
                         confirmedStopped = exitSnapshot == nil || exitSnapshot?.status == .stopped
                         consecutiveProbeFailures = 0
+                        probeInterval = Self.nextUnknownExitProbe(after: probeInterval)
                     } catch {
                         consecutiveProbeFailures += 1
+                        probeInterval = Self.unknownExitFirstProbeNs
                     }
                 }
                 guard confirmedStopped else {
@@ -487,11 +505,31 @@ extension ContainerStartRoute {
 
     enum Presence { case running, present, gone }
 
+    static func isPausedError(_ error: any Error) -> Bool {
+        if case ClientContainerError.paused = error { return true }
+        return String(describing: error).contains("is paused, unpause it instead")
+    }
+
+    /// moby's answers for a requested address (`--ip`, `--ip6`) the network cannot give.
+    static func requestedAddressError(_ error: any Error, container: ContainerSnapshot?) -> Abort? {
+        let message = String(describing: error)
+        let requestedV6 = container?.configuration.networks.compactMap { $0.options.ipv6Address?.description } ?? []
+        if message.contains("the requested address is already in use")
+            || requestedV6.contains(where: { message.contains("\($0) is already in use") })
+        {
+            return Abort(.forbidden, reason: "Address already in use")
+        }
+        if message.contains("is not a usable host address") || message.contains("already has another address") {
+            return Abort(.badRequest, reason: "invalid endpoint settings:\n\(message)")
+        }
+        return nil
+    }
+
     /// Whether a container is still there; a lookup that fails for another reason counts as present.
     static func lookup(_ id: String, client: ClientContainerProtocol) async -> Presence {
         do {
             guard let snapshot = try await client.getContainer(id: id) else { return .gone }
-            return snapshot.status == .running ? .running : .present
+            return snapshot.status.isActive ? .running : .present
         } catch ClientContainerError.notFound {
             return .gone
         } catch {
@@ -663,7 +701,7 @@ extension ContainerStartRoute {
     }
 
     static func ensureDNSSidecarBeforeStart(for container: ContainerSnapshot, req: Request) async {
-        guard container.status != .running,
+        guard !container.status.isActive,
             let dnsManager = req.application.storage[NetworkDNSManagerKey.self],
             let network = sidecarNetwork(
                 configuredNetworks: container.configuration.networks.map { $0.network },

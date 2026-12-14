@@ -66,7 +66,7 @@ struct ContainerWaitRoute: RouteCollection {
                                     break
                                 }
                                 guard let container = try? await client.getContainer(id: containerId),
-                                    container.status == .running
+                                    container.status.isActive
                                 else {
                                     let code = await ContainerExitCodeStore.shared.get(id: containerId) ?? 1
                                     statusCode = Int64(code)
@@ -229,7 +229,7 @@ extension ContainerWaitRoute {
         for _ in 0..<maxPolls {
             if Task.isCancelled { return nil }
             let container = try? await client.getContainer(id: containerId)
-            if container?.status == .running {
+            if container?.status.isActive == true {
                 sawRunning = true
             } else if sawRunning {
                 // The container ran and is no longer running: give the recorder a moment to

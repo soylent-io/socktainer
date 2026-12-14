@@ -96,6 +96,40 @@ struct ContainerInspectRouteNetworkSettingsTests {
         }
     }
 
+    @Test("A paused container is running and paused, with Docker's status")
+    func pausedContainerState() async throws {
+        let container = makeSnapshot(id: "p1", status: .paused, configuredNetworks: [], liveNetworks: [])
+        try await withRoute(container: container) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/p1/json") { res async throws in
+                let inspect = try res.content.decode(RESTContainerInspect.self)
+                #expect(inspect.State.Status == "paused")
+                #expect(inspect.State.Running)
+                #expect(inspect.State.Paused)
+                #expect(!inspect.State.Dead)
+            }
+        }
+    }
+
+    @Test("A requested address is reported as the endpoint's IPAMConfig")
+    func requestedAddressReported() async throws {
+        let options = AttachmentOptions(hostname: "c2", ipv4Address: try IPv4Address("10.231.0.50"))
+        let container = makeSnapshot(
+            id: "c2", status: .stopped,
+            configuredNetworks: [
+                AttachmentConfiguration(network: "ipnet", options: options),
+                AttachmentConfiguration(network: "other", options: AttachmentOptions(hostname: "c2")),
+            ],
+            liveNetworks: [])
+        try await withRoute(container: container) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/c2/json") { res async throws in
+                let inspect = try res.content.decode(RESTContainerInspect.self)
+                #expect(inspect.NetworkSettings.Networks?["ipnet"]?.IPAMConfig?.IPv4Address == "10.231.0.50")
+                #expect(inspect.NetworkSettings.Networks?["ipnet"]?.IPAMConfig?.IPv6Address == nil)
+                #expect(inspect.NetworkSettings.Networks?["other"]?.IPAMConfig == nil)
+            }
+        }
+    }
+
     @Test("A running container reports the aliases from its configured attachment")
     func runningContainerReportsConfiguredAliases() async throws {
         // The live attachment carries no aliases; only the persisted configuration does.

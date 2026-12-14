@@ -58,6 +58,20 @@ extension ContainerStatsRoute {
             }
             let nativeId = container.id
             let dockerId = DockerContainerID.hexId(for: container)
+            // The runtime has no stats for a paused VM: repeat the last sample (an empty one
+            // before the first), so a paused container reads as idle, as in moby, instead of
+            // ending the stream.
+            let lastSample = LastStatsSample()
+            let sampleOrLast: @Sendable (String) async throws -> ContainerResource.ContainerStats = { id in
+                do {
+                    let current = try await sample(id)
+                    await lastSample.set(current)
+                    return current
+                } catch {
+                    guard (try? await client.getContainer(id: id))?.status == .paused else { throw error }
+                    return await lastSample.value ?? .idle(id: id)
+                }
+            }
             let name = "/" + container.id
 
             var headers = HTTPHeaders()
@@ -68,7 +82,7 @@ extension ContainerStatsRoute {
                     defer { _ = writer.write(.end) }
 
                     do {
-                        var prevSample = try await sample(nativeId)
+                        var prevSample = try await sampleOrLast(nativeId)
                         var prevRead = Date()
 
                         if stream {
@@ -76,7 +90,7 @@ extension ContainerStatsRoute {
                             // until the client disconnects or the container stops.
                             while true {
                                 try await Task.sleep(for: sampleInterval)
-                                guard let currSample = try? await sample(nativeId) else { break }
+                                guard let currSample = try? await sampleOrLast(nativeId) else { break }
                                 let currRead = Date()
                                 let stats = RESTContainerStats.build(
                                     id: dockerId, name: name, prev: prevSample, curr: currSample,
@@ -94,7 +108,7 @@ extension ContainerStatsRoute {
                             // One-shot mode: take two samples one interval apart to get a
                             // CPU delta, then return a single JSON object and close.
                             try await Task.sleep(for: sampleInterval)
-                            guard let currSample = try? await sample(nativeId) else { return }
+                            guard let currSample = try? await sampleOrLast(nativeId) else { return }
                             let currRead = Date()
                             let stats = RESTContainerStats.build(
                                 id: dockerId, name: name, prev: prevSample, curr: currSample,
@@ -113,5 +127,19 @@ extension ContainerStatsRoute {
 
             return Response(status: .ok, headers: headers, body: body)
         }
+    }
+}
+
+private actor LastStatsSample {
+    private(set) var value: ContainerResource.ContainerStats?
+    func set(_ sample: ContainerResource.ContainerStats) { value = sample }
+}
+
+extension ContainerResource.ContainerStats {
+    /// No readings: what a paused container reports before its first sample.
+    static func idle(id: String) -> Self {
+        Self(
+            id: id, memoryUsageBytes: nil, memoryLimitBytes: nil, cpuUsageUsec: nil, networkRxBytes: nil,
+            networkTxBytes: nil, blockReadBytes: nil, blockWriteBytes: nil, numProcesses: nil)
     }
 }

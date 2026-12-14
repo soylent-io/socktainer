@@ -67,6 +67,13 @@ extension ContainerDeleteRoute {
                 // Checked before any side effect (healthcheck stop, DNS cleanup) so a
                 // rejected delete leaves the container fully intact. A container still
                 // shutting down (.stopping) counts as running, as it does in moby.
+                if let container, container.status == .paused, !force {
+                    throw Abort(
+                        .conflict,
+                        reason:
+                            "cannot remove container \"\(id)\": container is paused: unpause and then stop the container before removing or force remove"
+                    )
+                }
                 if let container, container.status == .running || container.status == .stopping, !force {
                     throw Abort(
                         .conflict,
@@ -95,7 +102,8 @@ extension ContainerDeleteRoute {
                     )
                 }
 
-                if let container, container.status == .running {
+                // The runtime resumes a paused container before stopping it.
+                if let container, container.status.isActive {
                     try await client.stop(id: id, signal: nil, timeout: nil)
                 }
                 try await client.delete(id: id)

@@ -24,6 +24,14 @@ struct ExternalEventWatcherTests {
         #expect(actions([:], ["a": try snapshot("web", .running)]) == ["web:create", "web:start"])
     }
 
+    @Test("a container paused and unpaused elsewhere emits pause and unpause, never die")
+    func pauseTransitions() throws {
+        #expect(actions(["a": try snapshot("web", .running)], ["a": try snapshot("web", .paused)]) == ["web:pause"])
+        #expect(actions(["a": try snapshot("web", .paused)], ["a": try snapshot("web", .running)]) == ["web:unpause"])
+        #expect(actions(["a": try snapshot("web", .paused)], ["a": try snapshot("web", .stopped)]) == ["web:die"])
+        #expect(actions([:], ["a": try snapshot("web", .paused)]) == ["web:create", "web:pause", "web:start"])
+    }
+
     @Test("new stopped container emits create only")
     func newStoppedContainer() throws {
         #expect(actions([:], ["a": try snapshot("web", .stopped)]) == ["web:create"])

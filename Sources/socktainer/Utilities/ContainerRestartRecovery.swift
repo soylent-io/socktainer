@@ -95,7 +95,7 @@ enum ContainerRestartRecovery {
                 // had before the restart instead of reporting a fresh zero.
                 await ContainerRestartState.shared.restoreAttempts(id: container.id, count: record?.restartAttempts ?? 0)
 
-                if container.status == .running {
+                if container.status.isActive {
                     try await store.recordObservedRunning(id: hexId)
                     await ContainerExitCodeStore.shared.remove(id: container.id)
                     let generation = await ContainerRestartState.shared.currentGeneration(id: container.id)

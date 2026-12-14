@@ -142,4 +142,55 @@ struct ContainerStatsRouteTests {
         }
         #expect(await sampled.ids.isEmpty)
     }
+
+    @Test("A paused container repeats its last sample instead of ending the response")
+    func pausedHoldsLastSample() async throws {
+        let running = Self.makeSnapshot(id: "paused-stats")
+        let paused = ContainerSnapshot(configuration: running.configuration, status: .paused, networks: [], startedDate: running.startedDate)
+        let sampled = SampledIDs()
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            let route = ContainerStatsRoute(
+                client: ResolvingClient(containers: [paused]),
+                sample: { id in
+                    await sampled.record(id)
+                    guard await sampled.ids.count == 1 else { throw ClientContainerError.paused(id: id) }
+                    return ContainerStats(
+                        id: id, memoryUsageBytes: 1024, memoryLimitBytes: 4096, cpuUsageUsec: 10,
+                        networkRxBytes: nil, networkTxBytes: nil, blockReadBytes: nil, blockWriteBytes: nil,
+                        numProcesses: 1)
+                },
+                sampleInterval: .milliseconds(10))
+            try app.register(collection: route)
+            try await app.testing().test(.GET, "/v1.51/containers/paused-stats/stats?stream=false") { res async throws in
+                #expect(res.status == .ok)
+                let json = try JSONSerialization.jsonObject(with: Data(buffer: res.body)) as? [String: Any]
+                #expect((json?["memory_stats"] as? [String: Any])?["usage"] as? Int == 1024)
+            }
+        }
+        #expect(await sampled.ids.count == 2)
+    }
+
+    @Test("A container paused before the first sample reads as idle")
+    func pausedBeforeFirstSample() async throws {
+        let running = Self.makeSnapshot(id: "paused-first")
+        let paused = ContainerSnapshot(configuration: running.configuration, status: .paused, networks: [], startedDate: running.startedDate)
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            let route = ContainerStatsRoute(
+                client: ResolvingClient(containers: [paused]),
+                sample: { id in throw ClientContainerError.paused(id: id) },
+                sampleInterval: .milliseconds(10))
+            try app.register(collection: route)
+            try await app.testing().test(.GET, "/v1.51/containers/paused-first/stats?stream=false") { res async throws in
+                #expect(res.status == .ok)
+                let json = try JSONSerialization.jsonObject(with: Data(buffer: res.body)) as? [String: Any]
+                #expect(json?["id"] != nil, "an idle stats object, not an empty body")
+            }
+        }
+    }
 }

@@ -25,6 +25,13 @@ export CT_HERE="$HERE"
 # shellcheck source=lib.sh
 source "$HERE/lib.sh"
 
+for tool in docker jq curl timeout; do
+    command -v "$tool" >/dev/null || {
+        echo "needs $tool (timeout: GNU coreutils)" >&2
+        exit 2
+    }
+done
+
 docker version --format '{{.Server.Version}}' >/dev/null 2>&1 || {
     echo "no Docker API at $DOCKER_HOST" >&2
     exit 2

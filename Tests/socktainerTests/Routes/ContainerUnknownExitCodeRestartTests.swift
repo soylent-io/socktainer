@@ -508,3 +508,19 @@ private actor UnknownExitMock: ClientContainerProtocol {
         ([], 0)
     }
 }
+
+@Suite("unknown-exit probe backoff")
+struct UnknownExitProbeBackoffTests {
+
+    @Test("the unknown-exit probe backs off from 100ms to at most 1s")
+    func probeBackoff() {
+        var interval = ContainerStartRoute.unknownExitFirstProbeNs
+        var seen: [UInt64] = []
+        for _ in 0..<8 {
+            seen.append(interval)
+            interval = ContainerStartRoute.nextUnknownExitProbe(after: interval)
+        }
+        #expect(seen.prefix(3) == [100_000_000, 200_000_000, 400_000_000])
+        #expect(seen.last == ContainerStartRoute.unknownExitMaxProbeNs)
+    }
+}

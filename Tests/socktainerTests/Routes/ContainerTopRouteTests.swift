@@ -119,6 +119,14 @@ struct ContainerTopRouteTests {
         #expect(await calls.arguments == [ContainerTopRoute.shellArguments(psArgs: "-ef")])
     }
 
+    @Test("a paused container is a conflict that says so")
+    func pausedContainer() async throws {
+        try await top(status: .paused) { res in
+            #expect(res.status == .conflict)
+            #expect(res.body.string.contains("is paused"))
+        }
+    }
+
     @Test("an unknown container is not found")
     func notFound() async throws {
         let route = ContainerTopRoute(client: MissingContainerClient()) { _, _ in (0, Data(), "") }

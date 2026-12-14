@@ -10,12 +10,17 @@ import ContainerResource
 actor StaticSnapshotClientMock: ClientContainerProtocol {
     private let snapshot: ContainerSnapshot?
     private let startError: (any Error)?
+    private let restartError: (any Error)?
     private let deleteError: (any Error)?
     private(set) var deleted: [String] = []
 
-    init(snapshot: ContainerSnapshot?, startError: (any Error)? = nil, deleteError: (any Error)? = nil) {
+    init(
+        snapshot: ContainerSnapshot?, startError: (any Error)? = nil, restartError: (any Error)? = nil,
+        deleteError: (any Error)? = nil
+    ) {
         self.snapshot = snapshot
         self.startError = startError
+        self.restartError = restartError
         self.deleteError = deleteError
     }
 
@@ -27,7 +32,9 @@ actor StaticSnapshotClientMock: ClientContainerProtocol {
         await ContainerExitCodeStore.shared.remove(id: id)
     }
     func stop(id: String, signal: String?, timeout: Int?) async throws {}
-    func restart(id: String, signal: String?, timeout: Int?) async throws {}
+    func restart(id: String, signal: String?, timeout: Int?) async throws {
+        if let restartError { throw restartError }
+    }
     func kill(id: String, signal: String?) async throws {}
     func delete(id: String) async throws {
         if let deleteError { throw deleteError }
@@ -47,4 +54,6 @@ actor StaticSnapshotClientMock: ClientContainerProtocol {
 extension ClientContainerProtocol {
     func prepareForStart(container: ContainerSnapshot) async throws {}
     func rename(id: String, newName: String) async throws {}
+    func pause(id: String) async throws {}
+    func unpause(id: String) async throws {}
 }

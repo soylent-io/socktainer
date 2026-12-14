@@ -106,6 +106,10 @@ struct ContainerTopRoute: RouteCollection {
         } catch ClientContainerError.ambiguousId(let reference, let matches) {
             throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matches.joined(separator: ", "))")
         }
+        // An exec cannot reach a frozen VM.
+        if container.status == .paused {
+            throw Abort(.conflict, reason: "Container \(DockerContainerID.hexId(for: container)) is paused, unpause the container before listing its processes")
+        }
         // A container in its stop grace period still runs its processes.
         guard container.status == .running || container.status == .stopping else {
             throw Abort(.conflict, reason: "container \(DockerContainerID.hexId(for: container)) is not running")

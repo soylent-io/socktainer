@@ -43,10 +43,10 @@ extension ContainerAttachRoute {
     }
 
     /// moby logs "detach" only when a streaming attach ends while the container still
-    /// runs (daemon/attach.go) — never for a logs-only attach, and never when the
+    /// runs, paused or not (daemon/attach.go) — never for a logs-only attach, and never when the
     /// container's own exit closed the stream. Shared by the HTTP and WS attach routes.
     static func broadcastLogDetach(container: ContainerSnapshot, stream: Bool, currentStatus: RuntimeStatus?, broadcaster: EventBroadcaster?) async {
-        guard stream, currentStatus == .running, let broadcaster else { return }
+        guard stream, currentStatus?.isActive == true, let broadcaster else { return }
         await broadcaster.broadcast(DockerEvent.containerEvent("detach", container: container))
     }
 
@@ -93,6 +93,10 @@ extension ContainerAttachRoute {
     static func preparedContainer(id: String, client: ClientContainerProtocol) async throws -> ContainerSnapshot {
         guard let container = try await client.getContainer(id: id) else {
             throw Abort(.notFound, reason: "No such container: \(id)")
+        }
+        // moby's answer (daemon/attach.go).
+        if container.status == .paused {
+            throw Abort(.conflict, reason: "You cannot attach to a paused container, unpause it first")
         }
         guard container.status == .stopped else { return container }
         try await client.prepareForStart(container: container)
@@ -260,7 +264,7 @@ extension ContainerAttachRoute {
                         let wrote = try await drainAvailable()
                         if !wrote {
                             let current = try? await containerClient.get(id: container.id)
-                            if current == nil || current?.status != .running {
+                            if current == nil || current?.status.isActive != true {
                                 // Give the log a brief moment to flush the last bytes.
                                 try? await Task.sleep(nanoseconds: 100_000_000)  // 100ms
                                 _ = try await drainAvailable()

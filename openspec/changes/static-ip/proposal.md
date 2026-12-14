@@ -10,7 +10,7 @@ container's allocator takes no address (F-static-ip).
   the network helper reserves the requested address; conflict and out-of-subnet errors.
 - socktainer: passes `IPAMConfig.IPv4Address`/`IPv6Address` from create and network connect;
   validates the address against the network's subnet at create (400); reports `IPAMConfig`
-  in inspect; maps an address in use at start to 409.
+  in inspect; maps an address in use at start to 403, as moby.
 - `network connect` after create stays a no-op unless VZ gains NIC hotplug (F-network-connect).
 
 ## Capabilities

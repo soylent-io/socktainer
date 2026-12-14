@@ -37,6 +37,7 @@ extension ContainerRestartRoute {
                 let matchList = matches.joined(separator: ", ")
                 throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matchList)")
             } catch {
+                if let abort = ContainerStartRoute.requestedAddressError(error, container: snapshot) { throw abort }
                 req.logger.error("Failed to restart container \(id): \(error)")
                 throw Abort(.internalServerError, reason: "Failed to restart container: \(error)")
             }
