@@ -106,9 +106,10 @@ extension ContainerInspectRoute {
                 .flatMap { Data($0.utf8) }
                 .flatMap { try? JSONDecoder().decode(HealthcheckConfig.self, from: $0) }
 
+            let hexId = DockerContainerID.hexId(for: container)
             // Round-trips the label the create route persisted; defaults to "no", matching moby.
             let restartPolicy =
-                await RestartPolicyManager.effectivePolicy(hexId: DockerContainerID.hexId(for: container), labels: container.configuration.labels)
+                await RestartPolicyManager.effectivePolicy(hexId: hexId, labels: container.configuration.labels)
                 ?? RestartPolicy(Name: "no", MaximumRetryCount: nil)
 
             let containerConfig: ContainerConfig = ContainerConfig(
@@ -182,7 +183,8 @@ extension ContainerInspectRoute {
                 }
             let hostConfig = HostConfig(
                 restartPolicy: restartPolicy,
-                portBindings: Self.hostConfigPortBindings(labels: container.configuration.labels, published: publishedPorts)
+                portBindings: Self.hostConfigPortBindings(labels: container.configuration.labels, published: publishedPorts),
+                memory: await MemoryLimitStore.shared.limit(hexId: hexId, for: container).map { Int($0) }
             )
 
             // Enhanced network settings with proper port mapping
@@ -230,7 +232,7 @@ extension ContainerInspectRoute {
             )
 
             return RESTContainerInspect(
-                Id: DockerContainerID.hexId(for: container),
+                Id: hexId,
                 Created: AppleContainerTimestampResolver.iso8601Timestamp(createdAt),
                 Path: container.configuration.initProcess.executable,
                 Args: container.configuration.initProcess.arguments,

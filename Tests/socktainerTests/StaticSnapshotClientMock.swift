@@ -56,4 +56,5 @@ extension ClientContainerProtocol {
     func rename(id: String, newName: String) async throws {}
     func pause(id: String) async throws {}
     func unpause(id: String) async throws {}
+    func setMemory(id: String, bytes: UInt64) async throws {}
 }
