@@ -10,4 +10,4 @@
 
 ## 3. Record
 
-- [ ] 3.1 Intel Mac: `cli:static_ip` and the conformance run; `parity.md`, findings
+- [x] 3.1 Intel Mac: `cli:static_ip` and the conformance run; `parity.md`, findings

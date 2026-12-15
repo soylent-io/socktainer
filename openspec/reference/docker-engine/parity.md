@@ -4,6 +4,12 @@ What real Docker clients do against socktainer, from `scripts/conformance/run.sh
 scenario; the cause names a finding. Extends upstream socktainer #14 (endpoint list) with
 client results.
 
+## Intel Mac, 2026-12-15 (B3, B5)
+
+`feat/pause-static-ip` on container 1.7.1-multiarch.6, CLI suite: 26 pass, 3 fail.
+`pause` and `static_ip` now pass; the failures are the known gaps `buildx_default`,
+`network_container_mode` (B4, socktainer side not yet done) and `rename` (M3).
+
 ## Intel Mac, 2026-12-13 (B3)
 
 Same setup on `apple-container` with the B3 `--rm` fix and `top`: 31 pass, 5 fail.
@@ -46,10 +52,10 @@ Before B2a (2026-12-10) five more failed on F-dns-forwarder-arm64.
 | cli | network_container_mode | FAIL | F-spike-container-mode (times out; the harness kills it) |
 | cli | run_start_fails | FAIL | F-start-fail-hang (arm64-only image: start fails correctly, `docker run` hangs) |
 | cli | top | FAIL | not implemented (B3) |
-| cli | pause | FAIL | not supported (B3, Q5) |
+| cli | pause | PASS | B3, container 1.7.1-multiarch.6 |
 | cli | commit | FAIL | not implemented (B3, F-container-commit) |
 | cli | rename | FAIL | only never-started containers |
-| cli | static_ip | FAIL | F-static-ip (B5) |
+| cli | static_ip | PASS | B5, container 1.7.1-multiarch.6 |
 | compose | web_db | PASS | B2a |
 | compose | build_depends | PASS | B2a |
 | compose | restart_service | PASS | B2a |
