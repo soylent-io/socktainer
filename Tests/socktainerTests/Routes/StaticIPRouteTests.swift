@@ -122,9 +122,17 @@ struct StaticIPRouteTests {
         arguments: [("10.0.0.0", HTTPStatus.forbidden), ("10.0.0.1", .forbidden), ("10.0.0.255", .forbidden), ("10.0.0.254", .badRequest)])
     func outsideRange(ip: String, status: HTTPStatus) throws {
         let message = bootstrapFailure("invalidArgument: \"\(ip) is outside the allocatable range 10.0.0.2-10.0.0.253\"")
-        var config = try requestingSnapshot().configuration
-        config.networks = [AttachmentConfiguration(network: "mynet", options: AttachmentOptions(hostname: "v6", ipv4Address: try IPv4Address(ip)))]
-        let requesting = ContainerSnapshot(configuration: config, status: .stopped, networks: [], startedDate: nil)
-        #expect(ContainerStartRoute.requestedAddressError(Failure(description: message), container: requesting)?.status == status)
+        // Without a snapshot too, as a restart whose lookup failed.
+        #expect(ContainerStartRoute.requestedAddressError(Failure(description: message), container: nil)?.status == status)
+        #expect(ContainerStartRoute.requestedAddressError(Failure(description: message), container: try requestingSnapshot())?.status == status)
+    }
+
+    @Test("an address is matched whole, not as the tail of another one in the error")
+    func wholeAddress() throws {
+        // The address the error names decides, and fd00:1::5 (requested) is only the tail of afd00:1::5.
+        let past = bootstrapFailure("invalidArgument: \"11.0.0.254 is outside the allocatable range 11.0.0.2-11.0.0.253\"")
+        #expect(ContainerStartRoute.requestedAddressError(Failure(description: past), container: nil)?.status == .badRequest)
+        let inUse = "exists: \"afd00:1::5 is already in use\""
+        #expect(ContainerStartRoute.requestedAddressError(Failure(description: inUse), container: try requestingSnapshot()) == nil)
     }
 }

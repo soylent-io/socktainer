@@ -516,9 +516,8 @@ extension ContainerStartRoute {
     static func requestedAddressError(_ error: any Error, container: ContainerSnapshot?) -> Abort? {
         let message = String(describing: error)
         let options = container?.configuration.networks.map(\.options) ?? []
-        let reserved = options.contains { $0.ipv4Address.map { reservedByMoby($0, message: message) } ?? false }
-        if reserved || message.contains("the requested address is already in use")
-            || options.contains(where: { $0.ipv6Address.map { message.contains("\($0) is already in use") } ?? false })
+        if reservedByMoby(message) || message.contains("the requested address is already in use")
+            || options.contains(where: { $0.ipv6Address.map { isQuoted(message, "\($0) is already in use") } ?? false })
         {
             return Abort(.forbidden, reason: "Address already in use")
         }
@@ -537,17 +536,22 @@ extension ContainerStartRoute {
         return nil
     }
 
-    /// Whether container (1.7.1-multiarch.8 on) refused `ip` as outside its allocatable range while
-    /// moby's IPAM holds it: the subnet's network, gateway and broadcast addresses, below and above
-    /// the range. The address just past the range is usable in moby but not in container.
-    static func reservedByMoby(_ ip: IPv4Address, message: String) -> Bool {
-        let marker = "\(ip) is outside the allocatable range "
-        guard hasError(message, code: .invalidArgument, marker), let found = message.range(of: marker) else { return false }
-        let bounds = message[found.upperBound...].prefix { $0 != "\"" }.split(separator: "-")
-        guard bounds.count == 2, let first = try? IPv4Address(String(bounds[0])), let last = try? IPv4Address(String(bounds[1])) else {
-            return false
-        }
+    /// Whether container (1.7.1-multiarch.8 on) refused an IPv4 address as outside its allocatable
+    /// range while moby's IPAM holds it: the subnet's network, gateway and broadcast addresses, below
+    /// and above the range. The address just past the range is usable in moby but not in container.
+    static func reservedByMoby(_ message: String) -> Bool {
+        let pattern = #/invalidArgument: "([0-9.]+) is outside the allocatable range ([0-9.]+)-([0-9.]+)"/#
+        guard let match = message.firstMatch(of: pattern),
+            let ip = try? IPv4Address(String(match.1)),
+            let first = try? IPv4Address(String(match.2)),
+            let last = try? IPv4Address(String(match.3))
+        else { return false }
         return ip.value < first.value || ip.value > last.value &+ 1
+    }
+
+    /// Whether `message` is `text` or holds it as the start of a quoted error message.
+    static func isQuoted(_ message: String, _ text: String) -> Bool {
+        message.hasPrefix(text) || message.contains("\"\(text)")
     }
 
     /// Whether `message` carries an error of `code` saying `fragment`. XPC keeps only the outer
