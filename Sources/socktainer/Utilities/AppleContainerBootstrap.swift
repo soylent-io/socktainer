@@ -89,9 +89,10 @@ public enum AppleContainerBootstrap {
     private static let startAttemptMessage = "[ INFO ] Apple Container service not running — attempting to start it..."
 
     /// Whether the CLI at `cliPath` should be used to start the service, expressed as the
-    /// outcome to report instead of starting. `nil` means go ahead: either the versions
-    /// agree, or the CLI's version could not be read — an unreadable version keeps the
-    /// previous behavior (attempt the start) rather than refusing on missing information.
+    /// outcome to report instead of starting. `nil` means go ahead: the CLI is compatible or
+    /// a local dev build (the compatibility check warns about it later), or its version could
+    /// not be read — an unreadable version keeps the previous behavior (attempt the start)
+    /// rather than refusing on missing information.
     ///
     /// `container system start` registers launchd services scoped to its own install root,
     /// so issuing it from a CLI that disagrees with the version socktainer was built
@@ -99,7 +100,7 @@ public enum AppleContainerBootstrap {
     /// `AppleContainerVersionCheck` reports on — but it runs after this bootstrap, so
     /// without this guard the start has already happened by then.
     static func mismatchOutcome(cliPath: String, cliVersion: String?, expectedVersion: String) -> Outcome? {
-        guard let cliVersion, cliVersion != expectedVersion else {
+        guard let cliVersion, AppleContainerVersionCheck.compatibility(of: cliVersion, required: expectedVersion) == .incompatible else {
             return nil
         }
         return .versionMismatch(cliPath: cliPath, detected: cliVersion, expected: expectedVersion)
