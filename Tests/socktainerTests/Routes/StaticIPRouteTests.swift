@@ -79,7 +79,19 @@ struct StaticIPRouteTests {
             ("fd00:1::5 is already in use", .forbidden),
             ("exists: \"fd00:1::6 is already in use\"", nil),
             ("exists: \"hostname web already has another address\"", .badRequest),
-            ("invalidArgument: \"10.0.0.1 is not a usable host address of 10.0.0.0/24 with gateway 10.0.0.1\"", .badRequest),
+            // Before container 1.7.1-multiarch.8: moby's IPAM holds the network, gateway and broadcast addresses.
+            ("invalidArgument: \"10.0.0.1 is not a usable host address of 10.0.0.0/24 with gateway 10.0.0.1\"", .forbidden),
+            ("invalidArgument: \"10.0.0.255 is not a usable host address of 10.0.0.0/24 with gateway 10.0.0.1\"", .forbidden),
+            ("invalidArgument: \"10.1.0.5 is not a usable host address of 10.0.0.0/24 with gateway 10.0.0.1\"", .badRequest),
+            // IPv6: the subnet and vmnet host addresses are held in moby too, the last one is not.
+            ("invalidArgument: \"fd00:1:: is not a usable host address of fd00:1::/64\"", .forbidden),
+            ("invalidArgument: \"fd00:1::1 is not a usable host address of fd00:1::/64\"", .forbidden),
+            ("invalidArgument: \"fd00:1::ffff:ffff:ffff:ffff is not a usable host address of fd00:1::/64\"", .badRequest),
+            ("invalidArgument: \"fd00:2::5 is not a usable host address of fd00:1::/64\"", .badRequest),
+            // Outside the subnet altogether, as after the network was recreated.
+            ("invalidArgument: \"10.0.0.5 is outside the allocatable range 10.1.0.2-10.1.0.253\"", .badRequest),
+            // The code must be the one of the error that says it.
+            ("invalidArgument: \"bad option\" (cause: \"internalError: \"10.0.0.254 is outside the allocatable range 10.0.0.2-10.0.0.253\"\")", nil),
             // container 1.7.1-multiarch.8: past the range is invalidArgument, the gateway below it too.
             ("invalidArgument: \"10.0.0.254 is outside the allocatable range 10.0.0.2-10.0.0.253\"", .badRequest),
             (bootstrapFailure("invalidArgument: \"10.0.0.254 is outside the allocatable range 10.0.0.2-10.0.0.253\""), .badRequest),
@@ -104,6 +116,13 @@ struct StaticIPRouteTests {
         let abort = ContainerStartRoute.requestedAddressError(Failure(description: message), container: try requestingSnapshot())
         #expect(abort?.status == .badRequest)
         #expect(abort?.reason == RequestedAddresses.noSubnets.reason)
+    }
+
+    @Test("the 400 for an unusable address names only the network's own message")
+    func unusableReason() {
+        let message = bootstrapFailure("invalidArgument: \"10.0.0.254 is outside the allocatable range 10.0.0.2-10.0.0.253\"")
+        let abort = ContainerStartRoute.requestedAddressError(Failure(description: message), container: nil)
+        #expect(abort?.reason == "invalid endpoint settings:\n10.0.0.254 is outside the allocatable range 10.0.0.2-10.0.0.253")
     }
 
     private struct Failure: Error, CustomStringConvertible { let description: String }

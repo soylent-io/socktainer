@@ -515,50 +515,57 @@ extension ContainerStartRoute {
     /// moby's answers for a requested address (`--ip`, `--ip6`) the network cannot give.
     static func requestedAddressError(_ error: any Error, container: ContainerSnapshot?) -> Abort? {
         let message = String(describing: error)
-        let options = container?.configuration.networks.map(\.options) ?? []
-        if reservedByMoby(message) || message.contains("the requested address is already in use")
-            || options.contains(where: { $0.ipv6Address.map { isQuoted(message, "\($0) is already in use") } ?? false })
+        let requestedV6 = container?.configuration.networks.compactMap(\.options.ipv6Address) ?? []
+        if message.contains("the requested address is already in use") || heldByMoby(message)
+            || requestedV6.contains(where: { message.hasPrefix("\($0) is already in use") || message.contains("\"\($0) is already in use") })
         {
             return Abort(.forbidden, reason: "Address already in use")
         }
         // A network without an IPv6 subnet, or whose guest interface cannot take a static IPv6
         // address: moby's answer for a network without IPv6 subnets.
-        if hasError(message, code: .invalidArgument, "the network has no IPv6 subnet for")
-            || hasError(message, code: .unsupported, "cannot set a requested IPv6 address")
+        if errorText(message, code: .invalidArgument, "the network has no IPv6 subnet for") != nil
+            || errorText(message, code: .unsupported, "cannot set a requested IPv6 address") != nil
         {
             return RequestedAddresses.noSubnets
         }
-        if message.contains("is not a usable host address") || message.contains("already has another address")
-            || hasError(message, code: .invalidArgument, "is outside the allocatable range")
-        {
-            return RequestedAddresses.invalid(message)
-        }
-        return nil
+        let unusable =
+            errorText(message, code: .invalidArgument, "is not a usable host address")
+            ?? errorText(message, code: .invalidArgument, "is outside the allocatable range")
+            ?? errorText(message, code: .exists, "already has another address")
+        return unusable.map(RequestedAddresses.invalid)
     }
 
-    /// Whether container (1.7.1-multiarch.8 on) refused an IPv4 address as outside its allocatable
-    /// range while moby's IPAM holds it: the subnet's network, gateway and broadcast addresses, below
-    /// and above the range. The address just past the range is usable in moby but not in container.
-    static func reservedByMoby(_ message: String) -> Bool {
-        let pattern = #/invalidArgument: "([0-9.]+) is outside the allocatable range ([0-9.]+)-([0-9.]+)"/#
-        guard let match = message.firstMatch(of: pattern),
+    /// Whether container refused an address that moby's IPAM holds: the subnet's network and
+    /// gateway (its first host) addresses, and the IPv4 broadcast address. container 1.7.1-multiarch.8
+    /// reports IPv4 ones as outside its range, which runs from past the gateway to two before the
+    /// broadcast; IPv6 ones, and IPv4 ones before .8, as not usable host addresses of the subnet.
+    static func heldByMoby(_ message: String) -> Bool {
+        if let text = errorText(message, code: .invalidArgument, "is outside the allocatable range"),
+            let match = text.wholeMatch(of: #/([0-9.]+) is outside the allocatable range ([0-9.]+)-([0-9.]+)/#),
             let ip = try? IPv4Address(String(match.1)),
             let first = try? IPv4Address(String(match.2)),
             let last = try? IPv4Address(String(match.3))
+        {
+            return [first.value &- 2, first.value &- 1, last.value &+ 2].contains(ip.value)
+        }
+        guard let text = errorText(message, code: .invalidArgument, "is not a usable host address"),
+            let match = text.prefixMatch(of: #/(\S+) is not a usable host address of (\S+)/#)
         else { return false }
-        return ip.value < first.value || ip.value > last.value &+ 1
+        if let ip = try? IPv4Address(String(match.1)), let subnet = try? CIDRv4(String(match.2)) {
+            return [subnet.lower.value, subnet.lower.value &+ 1, subnet.upper.value].contains(ip.value)
+        }
+        if let ip = try? IPv6Address(String(match.1)), let subnet = try? CIDRv6(String(match.2)) {
+            return [subnet.lower.value, subnet.lower.value &+ 1].contains(ip.value)
+        }
+        return false
     }
 
-    /// Whether `message` is `text` or holds it as the start of a quoted error message.
-    static func isQuoted(_ message: String, _ text: String) -> Bool {
-        message.hasPrefix(text) || message.contains("\"\(text)")
-    }
-
-    /// Whether `message` carries an error of `code` saying `fragment`. XPC keeps only the outer
-    /// error's code, so the runtime's and network's errors arrive as `code: "message"` text.
-    static func hasError(_ message: String, code: ContainerizationError.Code, _ fragment: String) -> Bool {
-        guard let start = message.range(of: "\(code): \"") else { return false }
-        return message[start.upperBound...].contains(fragment)
+    /// The message of an error of `code` in `message` that says `fragment`. XPC keeps only the
+    /// outer error's code, so the runtime's and network's errors arrive as `code: "message"` text.
+    static func errorText(_ message: String, code: ContainerizationError.Code, _ fragment: String) -> String? {
+        message.components(separatedBy: "\(code): \"").dropFirst()
+            .map { String($0.prefix { $0 != "\"" }) }
+            .first { $0.contains(fragment) }
     }
 
     /// Whether a container is still there; a lookup that fails for another reason counts as present.
