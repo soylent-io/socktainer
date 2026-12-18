@@ -527,9 +527,11 @@ extension ContainerStartRoute {
         {
             return Abort(.forbidden, reason: "Address already in use")
         }
-        // A network whose guest interface cannot take a static IPv6 address: moby's answer for a
-        // network without IPv6 subnets.
-        if hasError(message, code: .unsupported, "cannot set a requested IPv6 address") {
+        // A network without an IPv6 subnet, or whose guest interface cannot take a static IPv6
+        // address: moby's answer for a network without IPv6 subnets.
+        if hasError(message, code: .invalidArgument, "the network has no IPv6 subnet for")
+            || hasError(message, code: .unsupported, "cannot set a requested IPv6 address")
+        {
             return RequestedAddresses.noSubnets
         }
         if message.contains("is not a usable host address") || message.contains("already has another address")

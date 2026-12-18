@@ -89,6 +89,7 @@ struct StaticIPRouteTests {
             ("unsupported: \"network mynet cannot set a requested IPv6 address in the guest\"", .badRequest),
             (bootstrapFailure("unsupported: \"network mynet cannot set a requested IPv6 address in the guest\""), .badRequest),
             ("internalError: \"network mynet cannot set a requested IPv6 address in the guest\"", nil),
+            (bootstrapFailure("invalidArgument: \"the network has no IPv6 subnet for fd00:1::5\""), .badRequest),
         ] as [(String, HTTPStatus?)])
     func addressErrors(message: String, status: HTTPStatus?) throws {
         let requesting = try requestingSnapshot()
