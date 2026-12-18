@@ -61,9 +61,11 @@ struct RequestedAddressesTests {
             try RequestedAddresses(ipam(nil, "fd00:2::5")).validate(ipv4Subnet: subnet, ipv6Subnet: v6)
         }
         try RequestedAddresses(ipam(nil, "fd00:1::5")).validate(ipv4Subnet: subnet, ipv6Subnet: v6)
-        #expect(throws: Abort.self, "a network without an IPv6 subnet takes no IPv6 address") {
+        let abort = #expect(throws: Abort.self, "a network without an IPv6 subnet takes no IPv6 address") {
             try RequestedAddresses(ipam(nil, "fd00:1::5")).validate(ipv4Subnet: subnet, ipv6Subnet: nil)
         }
+        #expect(abort?.status == .badRequest)
+        #expect(abort?.reason == RequestedAddresses.noSubnets.reason)
     }
 
     @Test("an IPv6 address with an embedded IPv4 part (NAT64) is accepted")

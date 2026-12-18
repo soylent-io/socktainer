@@ -47,12 +47,19 @@ struct RequestedAddresses: Equatable {
         if let ipv4, !ipv4Subnet.contains(ipv4) {
             throw Self.invalid("no configured subnet or ip-range contain the IP address \(ipv4)")
         }
-        if let ipv6, !(ipv6Subnet?.contains(ipv6) ?? false) {
+        if ipv6 != nil, ipv6Subnet == nil {
+            throw Self.noSubnets
+        }
+        if let ipv6, let ipv6Subnet, !ipv6Subnet.contains(ipv6) {
             throw Self.invalid("no configured subnet or ip-range contain the IP address \(ipv6)")
         }
     }
 
-    private static func invalid(_ reason: String) -> Abort {
+    /// moby's answer for an address on a network without subnets of its family, such as
+    /// `--ip6` on a network without IPv6.
+    static let noSubnets = invalid("user specified IP address is supported only when connecting to networks with user configured subnets")
+
+    static func invalid(_ reason: String) -> Abort {
         Abort(.badRequest, reason: "invalid endpoint settings:\n\(reason)")
     }
 }

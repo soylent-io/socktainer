@@ -7,6 +7,11 @@ import VaporTesting
 
 @testable import socktainer
 
+/// The error a failed bootstrap reaches socktainer as: the runtime's error is text in the cause.
+private func bootstrapFailure(_ cause: String) -> String {
+    "internalError: \"failed to bootstrap container\" (cause: \"internalError: \"failed to bootstrap container v6 (cause: \"\(cause)\")\"\")"
+}
+
 @Suite("Static IP: request endpoints and start conflicts")
 struct StaticIPRouteTests {
     private func settings(_ json: String) throws -> ContainerNetworkSettings {
@@ -75,17 +80,39 @@ struct StaticIPRouteTests {
             ("exists: \"fd00:1::6 is already in use\"", nil),
             ("exists: \"hostname web already has another address\"", .badRequest),
             ("invalidArgument: \"10.0.0.1 is not a usable host address of 10.0.0.0/24 with gateway 10.0.0.1\"", .badRequest),
+            // container 1.7.1-multiarch.8: past the range is invalidArgument, the gateway below it too.
+            ("invalidArgument: \"10.0.0.254 is outside the allocatable range 10.0.0.2-10.0.0.253\"", .badRequest),
+            (bootstrapFailure("invalidArgument: \"10.0.0.254 is outside the allocatable range 10.0.0.2-10.0.0.253\""), .badRequest),
+            (bootstrapFailure("invalidArgument: \"10.0.0.1 is outside the allocatable range 10.0.0.2-10.0.0.253\""), .forbidden),
+            ("internalError: \"10.0.0.254 is outside the allocatable range 10.0.0.2-10.0.0.253\"", nil),
+            // A network whose guest interface cannot set the requested IPv6 address.
+            ("unsupported: \"network mynet cannot set a requested IPv6 address in the guest\"", .badRequest),
+            (bootstrapFailure("unsupported: \"network mynet cannot set a requested IPv6 address in the guest\""), .badRequest),
+            ("internalError: \"network mynet cannot set a requested IPv6 address in the guest\"", nil),
         ] as [(String, HTTPStatus?)])
     func addressErrors(message: String, status: HTTPStatus?) throws {
-        struct Failure: Error, CustomStringConvertible { let description: String }
-        let base = try makeContainerSnapshot(nativeId: "v6", ip: "10.0.0.9", network: "mynet", labels: [:], status: .stopped)
-        var config = base.configuration
-        config.networks = [
-            AttachmentConfiguration(network: "mynet", options: AttachmentOptions(hostname: "v6", ipv6Address: try IPv6Address("fd00:1::5")))
-        ]
-        let requesting = ContainerSnapshot(configuration: config, status: .stopped, networks: [], startedDate: nil)
+        let requesting = try requestingSnapshot()
         #expect(ContainerStartRoute.requestedAddressError(Failure(description: message), container: requesting)?.status == status)
         #expect(ContainerStartRoute.requestedAddressError(Failure(description: "bind: 127.0.0.1:5432 is already in use"), container: requesting) == nil)
         #expect(ContainerStartRoute.requestedAddressError(Failure(description: "exists: \"aa:bb:cc:dd:ee:ff is already in use\""), container: requesting) == nil)
+    }
+
+    @Test("a requested IPv6 address the guest cannot take is moby's no-IPv6-subnet 400")
+    func ipv6Unsupported() throws {
+        let message = bootstrapFailure("unsupported: \"network mynet cannot set a requested IPv6 address in the guest\"")
+        let abort = ContainerStartRoute.requestedAddressError(Failure(description: message), container: try requestingSnapshot())
+        #expect(abort?.status == .badRequest)
+        #expect(abort?.reason == RequestedAddresses.noSubnets.reason)
+    }
+
+    private struct Failure: Error, CustomStringConvertible { let description: String }
+
+    /// A stopped container requesting 10.0.0.1 and fd00:1::5 on mynet.
+    private func requestingSnapshot() throws -> ContainerSnapshot {
+        let base = try makeContainerSnapshot(nativeId: "v6", ip: "10.0.0.9", network: "mynet", labels: [:], status: .stopped)
+        var config = base.configuration
+        let options = AttachmentOptions(hostname: "v6", ipv4Address: try IPv4Address("10.0.0.1"), ipv6Address: try IPv6Address("fd00:1::5"))
+        config.networks = [AttachmentConfiguration(network: "mynet", options: options)]
+        return ContainerSnapshot(configuration: config, status: .stopped, networks: [], startedDate: nil)
     }
 }

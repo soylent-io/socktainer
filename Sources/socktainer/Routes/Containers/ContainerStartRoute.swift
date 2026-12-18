@@ -1,5 +1,7 @@
 import ContainerAPIClient
 import ContainerResource
+import ContainerizationError
+import ContainerizationExtras
 import Foundation
 import Logging
 import Vapor
@@ -513,16 +515,36 @@ extension ContainerStartRoute {
     /// moby's answers for a requested address (`--ip`, `--ip6`) the network cannot give.
     static func requestedAddressError(_ error: any Error, container: ContainerSnapshot?) -> Abort? {
         let message = String(describing: error)
-        let requestedV6 = container?.configuration.networks.compactMap { $0.options.ipv6Address?.description } ?? []
-        if message.contains("the requested address is already in use")
-            || requestedV6.contains(where: { message.contains("\($0) is already in use") })
+        let options = container?.configuration.networks.map(\.options) ?? []
+        // Since container 1.7.1-multiarch.8 the gateway, just below the allocatable range, is out of
+        // range rather than in use; moby's gateway is in use.
+        let gatewayRequested = options.contains {
+            guard let ip = $0.ipv4Address else { return false }
+            return hasError(message, code: .invalidArgument, "\(ip) is outside the allocatable range \(IPv4Address(ip.value &+ 1))-")
+        }
+        if gatewayRequested || message.contains("the requested address is already in use")
+            || options.contains(where: { $0.ipv6Address.map { message.contains("\($0) is already in use") } ?? false })
         {
             return Abort(.forbidden, reason: "Address already in use")
         }
-        if message.contains("is not a usable host address") || message.contains("already has another address") {
-            return Abort(.badRequest, reason: "invalid endpoint settings:\n\(message)")
+        // A network whose guest interface cannot take a static IPv6 address: moby's answer for a
+        // network without IPv6 subnets.
+        if hasError(message, code: .unsupported, "cannot set a requested IPv6 address") {
+            return RequestedAddresses.noSubnets
+        }
+        if message.contains("is not a usable host address") || message.contains("already has another address")
+            || hasError(message, code: .invalidArgument, "is outside the allocatable range")
+        {
+            return RequestedAddresses.invalid(message)
         }
         return nil
+    }
+
+    /// Whether `message` carries an error of `code` saying `fragment`. XPC keeps only the outer
+    /// error's code, so the runtime's and network's errors arrive as `code: "message"` text.
+    static func hasError(_ message: String, code: ContainerizationError.Code, _ fragment: String) -> Bool {
+        guard let start = message.range(of: "\(code): \"") else { return false }
+        return message[start.upperBound...].contains(fragment)
     }
 
     /// Whether a container is still there; a lookup that fails for another reason counts as present.
