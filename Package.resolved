@@ -33,8 +33,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/soylent-io/container.git",
       "state" : {
-        "revision" : "e9edd4e9b3fb9fc9c361a22089b3b90e470e944d",
-        "version" : "1.7.1-multiarch.5"
+        "revision" : "12e3831cf0ba306982627e2ef4fa99c36fb9cb92",
+        "version" : "1.7.1-multiarch.8"
       }
     },
     {
@@ -42,8 +42,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/soylent-io/containerization.git",
       "state" : {
-        "revision" : "cd463ecf2d537a9bb55cbcef832f5531beac4802",
-        "version" : "0.60.0-multiarch.3"
+        "revision" : "7ad5a5499b2879c6724c2c841f6e3fe9ea42837f",
+        "version" : "0.60.0-multiarch.7"
       }
     },
     {
