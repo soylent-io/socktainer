@@ -116,4 +116,15 @@ struct StaticIPRouteTests {
         config.networks = [AttachmentConfiguration(network: "mynet", options: options)]
         return ContainerSnapshot(configuration: config, status: .stopped, networks: [], startedDate: nil)
     }
+
+    @Test(
+        "the subnet's network, gateway and broadcast addresses are moby's 403; the address past the range is 400",
+        arguments: [("10.0.0.0", HTTPStatus.forbidden), ("10.0.0.1", .forbidden), ("10.0.0.255", .forbidden), ("10.0.0.254", .badRequest)])
+    func outsideRange(ip: String, status: HTTPStatus) throws {
+        let message = bootstrapFailure("invalidArgument: \"\(ip) is outside the allocatable range 10.0.0.2-10.0.0.253\"")
+        var config = try requestingSnapshot().configuration
+        config.networks = [AttachmentConfiguration(network: "mynet", options: AttachmentOptions(hostname: "v6", ipv4Address: try IPv4Address(ip)))]
+        let requesting = ContainerSnapshot(configuration: config, status: .stopped, networks: [], startedDate: nil)
+        #expect(ContainerStartRoute.requestedAddressError(Failure(description: message), container: requesting)?.status == status)
+    }
 }

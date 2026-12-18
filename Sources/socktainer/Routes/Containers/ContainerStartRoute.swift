@@ -516,13 +516,8 @@ extension ContainerStartRoute {
     static func requestedAddressError(_ error: any Error, container: ContainerSnapshot?) -> Abort? {
         let message = String(describing: error)
         let options = container?.configuration.networks.map(\.options) ?? []
-        // Since container 1.7.1-multiarch.8 the gateway, just below the allocatable range, is out of
-        // range rather than in use; moby's gateway is in use.
-        let gatewayRequested = options.contains {
-            guard let ip = $0.ipv4Address else { return false }
-            return hasError(message, code: .invalidArgument, "\(ip) is outside the allocatable range \(IPv4Address(ip.value &+ 1))-")
-        }
-        if gatewayRequested || message.contains("the requested address is already in use")
+        let reserved = options.contains { $0.ipv4Address.map { reservedByMoby($0, message: message) } ?? false }
+        if reserved || message.contains("the requested address is already in use")
             || options.contains(where: { $0.ipv6Address.map { message.contains("\($0) is already in use") } ?? false })
         {
             return Abort(.forbidden, reason: "Address already in use")
@@ -540,6 +535,19 @@ extension ContainerStartRoute {
             return RequestedAddresses.invalid(message)
         }
         return nil
+    }
+
+    /// Whether container (1.7.1-multiarch.8 on) refused `ip` as outside its allocatable range while
+    /// moby's IPAM holds it: the subnet's network, gateway and broadcast addresses, below and above
+    /// the range. The address just past the range is usable in moby but not in container.
+    static func reservedByMoby(_ ip: IPv4Address, message: String) -> Bool {
+        let marker = "\(ip) is outside the allocatable range "
+        guard hasError(message, code: .invalidArgument, marker), let found = message.range(of: marker) else { return false }
+        let bounds = message[found.upperBound...].prefix { $0 != "\"" }.split(separator: "-")
+        guard bounds.count == 2, let first = try? IPv4Address(String(bounds[0])), let last = try? IPv4Address(String(bounds[1])) else {
+            return false
+        }
+        return ip.value < first.value || ip.value > last.value &+ 1
     }
 
     /// Whether `message` carries an error of `code` saying `fragment`. XPC keeps only the outer
