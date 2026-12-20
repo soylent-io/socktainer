@@ -98,6 +98,11 @@ development Mac. Marks as in `README.md`.
   services restarted); `docker run -d` 2.1–2.6 s each; 294 MB host `footprint` per idle alpine
   container (117 MB used in the guest); web-db Compose stack `up --wait` 13.7 s with pulled
   images, 1.1 GB on the host for its two VMs [v: density.sh, 2026-12-14].
+  `-n 20` (container 1.7.1-multiarch.8, buildkit VM running): `docker run --rm alpine true`
+  3.0 s; `docker run -d` 2.2–3.8 s for the first 10, 3.2–4.3 s for 11–16, 7.2–9.2 s for 17–20;
+  298 MB host `footprint` per idle container (6.5 GB for 20); web-db `up --wait` 14.3 s, 1.1 GB
+  [v: density.sh -n 20, 2026-12-20]. Host memory scales linearly; start time doubles past ~16
+  VMs on the 16 GiB host.
 - **F-builder-amd64** — The fork's builder image `ghcr.io/soylent-io/container-builder-shim/builder:0.13.3-multiarch.1`
   runs as `linux/amd64` on the Intel Mac and `container build` works [v: `container list`,
   image built 2026-12-09].
