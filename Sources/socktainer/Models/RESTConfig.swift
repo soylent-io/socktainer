@@ -121,6 +121,8 @@ struct HostConfig: Content {
         networkMode: String? = nil,
         restartPolicy: RestartPolicy? = nil,
         portBindings: [String: [PortBinding]]? = nil,
+        memory: Int? = nil,
+        networkMode: String? = nil,
         autoRemove: Bool? = nil,
         ulimits: [Ulimit]? = nil
     ) {
@@ -157,7 +159,7 @@ struct HostConfig: Content {
         self.Links = nil
         self.LogConfig = nil
         self.LxcConf = nil
-        self.Memory = nil
+        self.Memory = memory
         self.MemorySwap = nil
         self.MemoryReservation = nil
         self.KernelMemory = nil
