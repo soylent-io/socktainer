@@ -1,6 +1,7 @@
 import ContainerAPIClient
 import ContainerResource
 import ContainerizationError
+import ContainerizationExtras
 import Foundation
 import Logging
 import Vapor
@@ -20,7 +21,15 @@ struct ContainerStartQuery: Content {
 extension ContainerStartRoute {
     /// How many consecutive `getContainer` failures the unknown-exit observer tolerates
     /// before it stops polling (100ms apart) and leaves cleanup to the next lifecycle.
+    /// Successful probes back off to `unknownExitMaxProbeNs`.
     static let unknownExitProbeFailureLimit = 50
+    static let unknownExitFirstProbeNs: UInt64 = 100_000_000
+    static let unknownExitMaxProbeNs: UInt64 = 1_000_000_000
+
+    /// Doubles the unknown-exit probe interval up to `unknownExitMaxProbeNs`.
+    static func nextUnknownExitProbe(after interval: UInt64) -> UInt64 {
+        min(interval * 2, unknownExitMaxProbeNs)
+    }
 
     static func handler(client: ClientContainerProtocol) -> @Sendable (Request) async throws -> HTTPStatus {
         { req in
@@ -67,6 +76,10 @@ extension ContainerStartRoute {
                 }
             } catch {
                 var (error, codeGeneration) = ClientContainerError.unwrappingFailedStart(error)
+                // moby's wording. Left to the start, which fails an attach parked for it too.
+                if Self.isPausedError(error) {
+                    throw Abort(.conflict, reason: "cannot start a paused container, try unpause instead")
+                }
                 if codeGeneration == nil, error is StartStateUnknownError, container.startedDate == nil {
                     // A never-started --rm container still goes, unless it runs after all (Apple
                     // refuses then): `docker run --rm` waits for its removal.
@@ -82,6 +95,7 @@ extension ContainerStartRoute {
                 await ContainerStartRoute.handleFailedStart(
                     container: container, codeGeneration: codeGeneration, client: client, req: req)
                 if gone { throw Abort(.notFound, reason: "No such container: \(id)") }
+                if let abort = ContainerStartRoute.requestedAddressError(error, container: container) { throw abort }
                 throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error))
             }
             req.logger.debug("Started container \(id)")
@@ -247,17 +261,15 @@ extension ContainerStartRoute {
                 // stop, re-checking the generation each time so a newer lifecycle can take
                 // over without this observer fighting it. A probe that keeps erroring is
                 // not a stopped container, so an unreachable client eventually gives up
-                // rather than polling forever.
-                // A live container whose exit wait failed is probed every 100ms for as long
-                // as the run lasts. This is a rare fallback, but each tick is an XPC
-                // round-trip to the same daemon that just failed the wait, so the loop is
-                // bounded by the failure limit below instead of running indefinitely.
+                // rather than polling forever. A live (or paused) container is probed as
+                // long as the run lasts, backing off from 100ms to 1s while probes succeed.
                 var consecutiveProbeFailures = 0
+                var probeInterval = Self.unknownExitFirstProbeNs
                 while !confirmedStopped, consecutiveProbeFailures < Self.unknownExitProbeFailureLimit {
                     guard await ContainerRestartState.shared.observes(id: nativeId, generation: generation) else {
                         return
                     }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    try? await Task.sleep(nanoseconds: probeInterval)
                     guard await ContainerRestartState.shared.observes(id: nativeId, generation: generation) else {
                         return
                     }
@@ -265,8 +277,10 @@ extension ContainerStartRoute {
                         exitSnapshot = try await client.getContainer(id: nativeId)
                         confirmedStopped = exitSnapshot == nil || exitSnapshot?.status == .stopped
                         consecutiveProbeFailures = 0
+                        probeInterval = Self.nextUnknownExitProbe(after: probeInterval)
                     } catch {
                         consecutiveProbeFailures += 1
+                        probeInterval = Self.unknownExitFirstProbeNs
                     }
                 }
                 guard confirmedStopped else {
@@ -547,6 +561,67 @@ extension ContainerStartRoute {
     /// `present` also when the lookup failed for another reason.
     enum Presence { case present, gone }
 
+    static func isPausedError(_ error: any Error) -> Bool {
+        if case ClientContainerError.paused = error { return true }
+        return String(describing: error).contains("is paused, unpause it instead")
+    }
+
+    /// moby's answers for a requested address (`--ip`, `--ip6`) the network cannot give.
+    static func requestedAddressError(_ error: any Error, container: ContainerSnapshot?) -> Abort? {
+        let message = String(describing: error)
+        let requestedV6 = container?.configuration.networks.compactMap(\.options.ipv6Address) ?? []
+        if message.contains("the requested address is already in use") || heldByMoby(message)
+            || requestedV6.contains(where: { message.hasPrefix("\($0) is already in use") || message.contains("\"\($0) is already in use") })
+        {
+            return Abort(.forbidden, reason: "Address already in use")
+        }
+        // A network without an IPv6 subnet, or whose guest interface cannot take a static IPv6
+        // address: moby's answer for a network without IPv6 subnets.
+        if errorText(message, code: .invalidArgument, "the network has no IPv6 subnet for") != nil
+            || errorText(message, code: .unsupported, "cannot set a requested IPv6 address") != nil
+        {
+            return RequestedAddresses.noSubnets
+        }
+        let unusable =
+            errorText(message, code: .invalidArgument, "is not a usable host address")
+            ?? errorText(message, code: .invalidArgument, "is outside the allocatable range")
+            ?? errorText(message, code: .exists, "already has another address")
+        return unusable.map(RequestedAddresses.invalid)
+    }
+
+    /// Whether container refused an address that moby's IPAM holds: the subnet's network and
+    /// gateway (its first host) addresses, and the IPv4 broadcast address. container 1.7.1-multiarch.8
+    /// reports IPv4 ones as outside its range, which runs from past the gateway to two before the
+    /// broadcast; IPv6 ones, and IPv4 ones before .8, as not usable host addresses of the subnet.
+    static func heldByMoby(_ message: String) -> Bool {
+        if let text = errorText(message, code: .invalidArgument, "is outside the allocatable range"),
+            let match = text.wholeMatch(of: #/([0-9.]+) is outside the allocatable range ([0-9.]+)-([0-9.]+)/#),
+            let ip = try? IPv4Address(String(match.1)),
+            let first = try? IPv4Address(String(match.2)),
+            let last = try? IPv4Address(String(match.3))
+        {
+            return [first.value &- 2, first.value &- 1, last.value &+ 2].contains(ip.value)
+        }
+        guard let text = errorText(message, code: .invalidArgument, "is not a usable host address"),
+            let match = text.prefixMatch(of: #/(\S+) is not a usable host address of (\S+)/#)
+        else { return false }
+        if let ip = try? IPv4Address(String(match.1)), let subnet = try? CIDRv4(String(match.2)) {
+            return [subnet.lower.value, subnet.lower.value &+ 1, subnet.upper.value].contains(ip.value)
+        }
+        if let ip = try? IPv6Address(String(match.1)), let subnet = try? CIDRv6(String(match.2)) {
+            return [subnet.lower.value, subnet.lower.value &+ 1].contains(ip.value)
+        }
+        return false
+    }
+
+    /// The message of an error of `code` in `message` that says `fragment`. XPC keeps only the
+    /// outer error's code, so the runtime's and network's errors arrive as `code: "message"` text.
+    static func errorText(_ message: String, code: ContainerizationError.Code, _ fragment: String) -> String? {
+        message.components(separatedBy: "\(code): \"").dropFirst()
+            .map { String($0.prefix { $0 != "\"" }) }
+            .first { $0.contains(fragment) }
+    }
+
     static func lookup(_ id: String, client: ClientContainerProtocol) async -> Presence {
         do {
             return try await client.getContainer(id: id) == nil ? .gone : .present
@@ -692,7 +767,7 @@ extension ContainerStartRoute {
     }
 
     static func ensureDNSSidecarBeforeStart(for container: ContainerSnapshot, req: Request) async {
-        guard container.status != .running,
+        guard !container.status.isActive,
             let dnsManager = req.application.storage[NetworkDNSManagerKey.self],
             let network = sidecarNetwork(
                 configuredNetworks: container.configuration.networks.map { $0.network },

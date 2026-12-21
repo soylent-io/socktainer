@@ -187,7 +187,7 @@ extension CommitRoute {
         try ImageCreateRoute.applyChanges(query.changes ?? [], to: &requested)
         let config = CommitImageConfig.merge(requested, container: containerConfig)
 
-        // `pause` is ignored: Apple Container cannot pause, so a running guest is flushed instead.
+        // `pause` is ignored: a running guest is flushed instead (a paused one was flushed by /pause).
         let tarPath: URL
         do {
             tarPath = try await archiveClient.exportRootfs(container: container)

@@ -262,7 +262,7 @@ extension ContainerAttachWSRoute {
                 }
             } else {
                 let current = try? await containerClient.get(id: container.id)
-                if current == nil || current?.status != .running {
+                if current?.status.isActive != true {
                     if let flush = try? fileHandle.read(upToCount: 4096), !flush.isEmpty {
                         try? await ws.send(raw: flush, opcode: .binary)
                     }

@@ -174,6 +174,8 @@ private actor FakeAppleContainer {
         launches += 1
     }
 
+    func pause() { snapshot.status = .paused }
+
     /// Apple stops what a failed start booted.
     func beginStopping() { snapshot.status = .stopping }
 
@@ -321,6 +323,30 @@ struct ContainerLifecycleTests {
         #expect(try await start(id, container.steps(), reason: .restartPolicy(after: first)) == .superseded)
         #expect(await container.launches == 2)
         #expect(await restarts.count(id: id) == 1)
+    }
+
+    @Test("a start of a paused container is refused and keeps its run; a restart launches it again")
+    func paused() async throws {
+        let id = "gate-paused"
+        let container = try FakeAppleContainer(id)
+        let run = try generation(try await start(id, container.steps()))
+        await container.pause()
+        let (_, token) = try await park(id)
+        await #expect {
+            try await start(id, container.steps(), attach: token)
+        } throws: { error in
+            if case ClientContainerError.paused = error { true } else { false }
+        }
+        // `docker start -a` ends rather than hangs.
+        await #expect(throws: ClientContainerError.self) {
+            _ = try await PendingAttachStart.shared.waitForStart(containerId: id, token: token)
+        }
+        #expect(await restarts.isCurrent(id: id, generation: run))
+        _ = try await ClientContainerService.restartSerialized(id: id, hexId: "\(id)-hex", steps: container.steps()) { _ in
+            await container.stop()
+        }
+        #expect(await container.launches == 2)
+        await container.stop()
     }
 
     @Test("a start of a container being stopped launches nothing and keeps the explicit stop")

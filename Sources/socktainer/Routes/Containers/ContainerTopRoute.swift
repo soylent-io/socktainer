@@ -158,6 +158,10 @@ struct ContainerTopRoute: RouteCollection {
         guard let container = resolved else {
             throw Abort(.notFound, reason: "No such container: \(id)")
         }
+        // An exec cannot reach a frozen VM.
+        if container.status == .paused {
+            throw Abort(.conflict, reason: "Container \(DockerContainerID.hexId(for: container)) is paused, unpause the container before listing its processes")
+        }
         // A container in its stop grace period still runs its processes.
         guard container.status == .running || container.status == .stopping else {
             throw notRunning(container)

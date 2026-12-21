@@ -155,13 +155,42 @@ struct ClientBuilderService: ClientBuilderProtocol {
         return try await containerClient.withClient { try await $0.dial(id: container.id, port: builderPort) }
     }
 
+    enum BuilderAction: Equatable { case use, resume, start }
+
+    /// A running builder is used, a paused one resumed (a start would fail), any other started.
+    static func builderAction(for status: RuntimeStatus) -> BuilderAction {
+        switch status {
+        case .running: return .use
+        case .paused: return .resume
+        default: return .start
+        }
+    }
+
     private func runningBuilderContainer(logger: Logger?) async throws -> ContainerSnapshot {
         do {
             let container = try await containerClient.withClient { try await $0.get(id: builderContainerId) }
-            if container.status == .running {
+            switch Self.builderAction(for: container.status) {
+            case .use:
                 return container
+            case .resume:
+                logger?.info("Builder container is paused, resuming it")
+                do {
+                    try await containerClient.withClient { try await $0.resume(id: builderContainerId) }
+                    return try await containerClient.withClient { try await $0.get(id: builderContainerId) }
+                } catch let resumeFailure {
+                    // By its state now: ContainerClient wraps the runtime's errors in an internalError.
+                    if let now = try? await containerClient.withClient({ try await $0.get(id: builderContainerId) }) {
+                        switch Self.builderAction(for: now.status) {
+                        case .use: return now
+                        case .resume: throw resumeFailure
+                        case .start: break
+                        }
+                    }
+                    logger?.info("Builder container is no longer paused, starting it")  // stopped or removed meanwhile
+                }
+            case .start:
+                logger?.info("Builder container is \(container.status), starting it")
             }
-            logger?.info("Builder container is \(container.status), starting it")
         } catch let error as ContainerizationError where error.code == .notFound {
             logger?.info("Builder container not found, creating a new builder instance")
         }

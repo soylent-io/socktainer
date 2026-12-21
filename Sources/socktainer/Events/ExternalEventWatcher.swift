@@ -66,17 +66,23 @@ actor ExternalEventWatcher {
     static func containerTransitions(previous: [String: ContainerSnapshot], current: [String: ContainerSnapshot]) -> [DockerEvent] {
         var result: [DockerEvent] = []
         for (id, container) in current {
-            let isRunning = container.status == .running
+            let isRunning = container.status.isActive
             guard let before = previous[id] else {
                 result.append(.containerEvent("create", container: container))
                 if isRunning { result.append(.containerEvent("start", container: container)) }
+                if container.status == .paused { result.append(.containerEvent("pause", container: container)) }
                 continue
             }
-            let wasRunning = before.status == .running
+            let wasRunning = before.status.isActive
             if isRunning && !wasRunning {
                 result.append(.containerEvent("start", container: container))
             } else if !isRunning && wasRunning {
                 result.append(.containerEvent("die", container: container))
+            }
+            if container.status == .paused && before.status != .paused {
+                result.append(.containerEvent("pause", container: container))
+            } else if container.status == .running && before.status == .paused {
+                result.append(.containerEvent("unpause", container: container))
             }
         }
         for (id, container) in previous where current[id] == nil {

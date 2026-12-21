@@ -210,11 +210,7 @@ struct ExecRoute: RouteCollection {
                 throw Abort(.notFound, reason: "No such container: \(containerId)")
             }
 
-            do {
-                try client.enforceContainerRunning(container: container)
-            } catch {
-                throw Abort(.conflict, reason: "Container is not running")
-            }
+            try ExecRoute.requireRunning(container, client: client)
 
             // there is an error if we provides attachStderr with terminal true
             var attachStderr = body.AttachStderr ?? true
@@ -254,6 +250,16 @@ struct ExecRoute: RouteCollection {
         }
     }
 
+    private static func requireRunning(_ container: ContainerSnapshot, client: ClientContainerProtocol) throws {
+        do {
+            try client.enforceContainerRunning(container: container)
+        } catch ClientContainerError.paused {
+            throw Abort(.conflict, reason: ExecRoute.pausedReason(container))
+        } catch {
+            throw Abort(.conflict, reason: "Container is not running")
+        }
+    }
+
     // Applies the exec request's Env, User and WorkingDir on top of the
     // container's init process configuration, mirroring how container create
     // handles the same fields. Without this the Docker API fields are ignored
@@ -286,7 +292,7 @@ struct ExecRoute: RouteCollection {
                 throw Abort(.notFound, reason: "No such container: \(config.containerId)")
             }
 
-            try client.enforceContainerRunning(container: container)
+            try ExecRoute.requireRunning(container, client: client)
 
             // Apply the request's Env/User/WorkingDir before marking the exec
             // started: applying them can throw, and doing so after markStarted
@@ -890,5 +896,12 @@ struct ExecRoute: RouteCollection {
         }
 
         return Response(status: .ok)
+    }
+}
+
+extension ExecRoute {
+    /// moby's message for an exec into a paused container.
+    static func pausedReason(_ container: ContainerSnapshot) -> String {
+        "Container \(DockerContainerID.hexId(for: container)) is paused, unpause the container before exec"
     }
 }

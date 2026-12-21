@@ -99,7 +99,7 @@ enum ContainerRestartRecovery {
                 // had before the restart instead of reporting a fresh zero.
                 await ContainerRestartState.shared.restoreAttempts(id: container.id, count: record?.restartAttempts ?? 0)
 
-                if container.status == .running {
+                if container.status.isActive {
                     let run = try await ClientContainerService.adoptIfRunning(
                         id: container.id, hexId: hexId, store: store, waitForExit: waitForExit,
                         lookup: { try await client.getContainer(id: hexId) })

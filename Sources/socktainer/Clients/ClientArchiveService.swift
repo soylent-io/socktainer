@@ -54,6 +54,8 @@ enum ClientArchiveError: Error, LocalizedError {
     /// The uploaded archive is corrupt or truncated: the client's fault.
     case invalidArchive(reason: String)
     case operationFailed(message: String)
+    /// The guest cannot be reached and its rootfs is in use, so nothing can be copied in.
+    case containerPaused(id: String)
 
     var errorDescription: String? {
         switch self {
@@ -71,6 +73,8 @@ enum ClientArchiveError: Error, LocalizedError {
             return "Invalid archive: \(reason)"
         case .operationFailed(let message):
             return "Archive operation failed: \(message)"
+        case .containerPaused(let id):
+            return "Container \(id) is paused, unpause the container before copying files through it"
         }
     }
 }
@@ -270,7 +274,9 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// it. A file the guest wrote recently sits in the guest page cache until it is
     /// written back, so reading it straight away reports "not found" (for example a
     /// step's `$GITHUB_OUTPUT` file read back by `docker cp`). Only a running
-    /// container has a live guest; stopped and never-started ones are read as-is.
+    /// container has a live guest to flush; stopped and never-started ones are read
+    /// as-is, and so is a paused one, which `ClientContainerService.pause` flushed (one
+    /// paused by another client, or whose flush failed, may lack its latest writes).
     ///
     /// Best effort: a failed or stalled flush is logged and the read goes ahead with
     /// whatever is already on disk, which is what happened before the flush existed.
@@ -284,34 +290,49 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// clients.
     private func flushIfRunning(_ container: ContainerSnapshot) async {
         guard container.status == .running else { return }
-        let breaker = flushBreaker
+        let flushGuest = flushGuest
+        await Self.guardedFlush(container, breaker: flushBreaker, timeout: flushTimeout, sleep: flushDeadline) {
+            try await flushGuest(container)
+        }
+    }
+
+    /// `boundedFlush` behind `breaker`: skipped while an earlier flush of the container is
+    /// stuck, so a wedged guest does not pile up abandoned syncs. Returns whether it flushed.
+    @discardableResult
+    static func guardedFlush(
+        _ container: ContainerSnapshot,
+        breaker: GuestFlushBreaker = .shared,
+        timeout: Duration = defaultFlushTimeout,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        _ flush: @escaping @Sendable () async throws -> Void
+    ) async -> Bool {
         guard let attempt = breaker.begin(containerId: container.id) else {
-            Self.log.debug(
-                "Skipping guest sync before archive read for \(container.id): an earlier sync timed out; reading rootfs as-is until it returns or the trip expires"
+            log.debug(
+                "Skipping guest sync for \(container.id): an earlier sync timed out; until it returns or the trip expires the rootfs is used as-is"
             )
-            return
+            return false
         }
         if attempt.isProbe {
-            Self.log.debug("Probing guest sync before archive read for \(container.id) after an earlier timeout")
+            log.debug("Probing guest sync for \(container.id) after an earlier timeout")
         }
-        let flushGuest = flushGuest
-        let outcome = await Self.boundedFlush(timeout: flushTimeout, sleep: flushDeadline) {
+        let outcome = await boundedFlush(timeout: timeout, sleep: sleep) {
             // Runs inside the work `runBounded` waits on, so it also runs when this
-            // flush returns long after the read gave up on it.
+            // flush returns long after the caller gave up on it.
             defer { breaker.finish(attempt) }
-            try await flushGuest(container)
+            try await flush()
         }
         switch outcome {
         case .flushed:
-            break
+            return true
         case .failed(let error):
-            Self.log.debug("Guest sync before archive read failed for \(container.id): \(error)")
+            log.debug("Guest sync failed for \(container.id): \(error)")
         case .timedOut:
             breaker.abandon(attempt)
-            Self.log.warning(
-                "Guest sync before archive read did not finish within \(flushTimeout) for \(container.id); reading rootfs as-is and skipping guest syncs for this container until it returns or the trip expires"
+            log.warning(
+                "Guest sync did not finish within \(timeout) for \(container.id); the rootfs is used as-is and guest syncs for this container are skipped until it returns or the trip expires"
             )
         }
+        return false
     }
 
     enum FlushOutcome: Sendable {
@@ -359,6 +380,13 @@ struct ClientArchiveService: ClientArchiveProtocol {
         var description: String { "/bin/sync exited with status \(status)" }
     }
 
+    /// An exec cannot reach a frozen guest.
+    static func refuseIfPaused(_ container: ContainerSnapshot) throws {
+        if container.status == .paused {
+            throw ClientArchiveError.containerPaused(id: DockerContainerID.hexId(for: container))
+        }
+    }
+
     /// Run `/bin/sync` as root in the guest, from `/` (the image's working directory
     /// may not exist). Throws if the exec cannot be created or started (for example
     /// an image without `/bin/sync`) or exits non-zero.
@@ -400,12 +428,14 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let existsInRootfs = reader.exists(FilePath(normalizedPath))
         // The rootfs reader cannot see volume and bind mounts; a running
         // container answers through an exec in its own mount namespace.
+        // A paused guest cannot serve what only it can see (mounts, paths missing from the rootfs).
         if readsThroughGuest(
             path: normalizedPath,
-            isRunning: container.status == .running,
+            isRunning: container.status.isActive,
             mountDestinations: container.configuration.mounts.map(\.destination),
             existsInRootfs: existsInRootfs)
         {
+            try Self.refuseIfPaused(container)
             return try await statPathViaGuestShell(container: container, path: normalizedPath)
         }
         guard existsInRootfs else {
@@ -448,12 +478,14 @@ struct ClientArchiveService: ClientArchiveProtocol {
             reader.exists(FilePath(normalizedPath)) || reader.exists(FilePath(normalizedPath), followSymlinks: false)
         // Paths on volume and bind mounts are invisible to the rootfs reader;
         // a running container serves them through a guest exec.
+        // A paused guest cannot serve what only it can see (mounts, paths missing from the rootfs).
         if readsThroughGuest(
             path: normalizedPath,
-            isRunning: container.status == .running,
+            isRunning: container.status.isActive,
             mountDestinations: container.configuration.mounts.map(\.destination),
             existsInRootfs: existsInRootfs)
         {
+            try Self.refuseIfPaused(container)
             return try await getArchiveViaGuestShell(container: container, path: normalizedPath)
         }
         guard existsInRootfs else {
@@ -589,6 +621,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         // rewriting and swapping the file on the host is never seen by the guest
         // (and guest writes would diverge from the swapped file). Inject through
         // the live container instead.
+        try Self.refuseIfPaused(container)
         if container.status == .running {
             try await putArchiveViaCopyIn(
                 container: container,
@@ -1633,6 +1666,9 @@ struct ClientArchiveService: ClientArchiveProtocol {
 /// later). Only containers whose flush timed out get one, so the map is bounded by
 /// the wedged containers the server has seen.
 final class GuestFlushBreaker: @unchecked Sendable {
+    /// The daemon's breaker, shared by archive reads and `/pause`.
+    static let shared = GuestFlushBreaker()
+
     /// How long a trip lasts before one probe flush is allowed.
     static let defaultReArmInterval: Duration = .seconds(60)
 

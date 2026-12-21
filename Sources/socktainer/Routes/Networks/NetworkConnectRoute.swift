@@ -1,3 +1,4 @@
+import ContainerResource
 import Vapor
 
 struct RESTNetworkConnect: Content {
@@ -33,6 +34,7 @@ struct NetworkConnectRoute: RouteCollection {
             else {
                 return Response(status: .ok)
             }
+            try Self.checkRequestedAddress(RequestedAddresses(body.EndpointConfig?.IPAMConfig), container: container, network: network)
 
             let aliases = (body.EndpointConfig?.Aliases ?? []).filter { !$0.isEmpty }
             let previous = ConnectedNetworkAliases.shared.set(nativeId: container.id, network: network, aliases: aliases)
@@ -47,6 +49,21 @@ struct NetworkConnectRoute: RouteCollection {
                 }
             }
             return Response(status: .ok)
+        }
+    }
+}
+
+extension NetworkConnectRoute {
+    /// For a network the container is on: its NICs are fixed at create, so an address can
+    /// only be the one it already has there. Elsewhere connect stays a no-op.
+    static func checkRequestedAddress(_ requested: RequestedAddresses, container: ContainerSnapshot, network: String) throws {
+        guard !requested.isEmpty else { return }
+        let configured = container.configuration.networks.first { $0.network == network }?.options
+        let live = container.networks.first { $0.network == network }
+        let v4 = requested.ipv4.map { $0 == configured?.ipv4Address || $0 == live?.ipv4Address.address } ?? true
+        let v6 = requested.ipv6.map { $0 == configured?.ipv6Address || $0 == live?.ipv6Address?.address } ?? true
+        guard v4 && v6 else {
+            throw Abort(.badRequest, reason: "invalid endpoint settings:\nan address can only be requested at create (docker run --ip)")
         }
     }
 }

@@ -57,8 +57,10 @@ extension ContainerRestartRoute {
                     // Removed while restarting, e.g. by a failed pre-start rebuild.
                     throw Abort(.notFound, reason: "No such container: \(id)")
                 }
+                if let abort = ContainerStartRoute.requestedAddressError(error, container: snapshot) { throw abort }
                 throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error, action: "restart"))
             } catch {
+                if let abort = ContainerStartRoute.requestedAddressError(error, container: snapshot) { throw abort }
                 req.logger.error("Failed to restart container \(id): \(error)")
                 throw Abort(.internalServerError, reason: "Failed to restart container: \(error)")
             }
