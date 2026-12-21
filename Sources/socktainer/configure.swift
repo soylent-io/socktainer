@@ -195,7 +195,9 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil, dnsPortCLI: In
     try app.register(collection: ConfigsRoute())
 
     // --- session route ---
-    try app.register(collection: SessionRoute())
+    let buildKitDialer = BuilderVMBuildKitDialer(builder: builderClient)
+    try app.register(collection: SessionRoute(dialer: buildKitDialer))
+    try app.register(collection: GRPCRoute(dialer: buildKitDialer, importer: BuildKitImageImporter(containerSystemConfig: systemConfig)))
 
     // --- miscellaneous ---
     try app.register(collection: AuthRoute(client: registryClient))
