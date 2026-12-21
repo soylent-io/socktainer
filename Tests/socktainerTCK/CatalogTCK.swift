@@ -8,10 +8,13 @@ import Testing
     /// deviation worth fixing.
     static let nonStandard: Set<String> = [
         "GET /plugins/{name}",  // the API has DELETE /plugins/{name} and GET /plugins/{name}/json
-        "GET /session",  // POST in the API (both: #619)
+        "POST /grpc",  // dockerd has it, but leaves it out of the API: BuildKit's control API, for buildx
     ]
     /// Registered routes deliberately left without a check, with the reason.
-    static let unchecked: [String: String] = [:]
+    static let unchecked: [String: String] = [
+        "POST /grpc": "upgrades to BuildKit's gRPC; covered by the unit tests of the BuildKit proxy",
+        "POST /session": "upgrades to BuildKit's gRPC; covered by the unit tests of the BuildKit proxy",
+    ]
 
     static func matches(_ pattern: String, in text: String) -> [[String]] {
         let regex = try! NSRegularExpression(pattern: pattern)

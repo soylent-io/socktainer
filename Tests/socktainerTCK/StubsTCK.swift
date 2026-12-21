@@ -43,7 +43,6 @@ struct StubsTCK {
         ("STB-035", .GET, "/tasks"),
         ("STB-036", .GET, "/tasks/{id}"),
         ("STB-037", .GET, "/tasks/{id}/logs"),
-        ("STB-038", .GET, "/session"),
     ]
 
     @Test func unsupportedEndpointsAnswerAnError() async throws {
