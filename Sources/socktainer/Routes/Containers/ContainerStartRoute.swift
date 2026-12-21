@@ -746,6 +746,12 @@ extension ContainerStartRoute {
         )
     }
 
+    /// A running container whose network addresses aren't assigned yet. Not one that
+    /// already exited (`docker run --rm alpine true`), has no networks, or shares a pod's.
+    static func awaitsAttachments(_ snapshot: ContainerSnapshot) -> Bool {
+        snapshot.status == .running && snapshot.networks.isEmpty && !snapshot.configuration.networks.isEmpty
+    }
+
     /// Waits briefly for the container's network IP, re-registers its DNS entries, and
     /// (re-)starts its healthcheck loop. Shared by the HTTP handler and the internal
     /// restart-policy restart, so both leave a restarted container's DNS/health state current.
@@ -761,12 +767,10 @@ extension ContainerStartRoute {
         // (500 ms total): Apple Container may return the container before the vmnet IP
         // is assigned, leaving networks[] empty on the first fetch.
         var startedSnapshot = (try? await client.getContainer(hexId: hexId, nativeId: nativeId)) ?? nil
-        if startedSnapshot?.networks.isEmpty == true {
+        if let snapshot = startedSnapshot, awaitsAttachments(snapshot) {
             for _ in 0..<5 {
                 try? await Task.sleep(nanoseconds: 100_000_000)
-                if let refreshed = try? await client.getContainer(hexId: hexId, nativeId: nativeId),
-                    !refreshed.networks.isEmpty
-                {
+                if let refreshed = try? await client.getContainer(hexId: hexId, nativeId: nativeId), !awaitsAttachments(refreshed) {
                     startedSnapshot = refreshed
                     break
                 }
