@@ -316,6 +316,38 @@ struct StopSignalValidationTests {
     }
 }
 
+/// A bad `platform` was an Apple parser error (500); moby answers 400 with containerd's text.
+@Suite("ContainerCreateRoute — platform")
+struct ContainerCreatePlatformTests {
+
+    @Test("A bad platform is a 400 with moby's text, even with another invalid field")
+    func badPlatformReturns400() async throws {
+        try await withCreateRouteApp(maxBodySize: "64mb") { app in
+            try await app.testing().test(
+                .POST, "/v1.51/containers/create?platform=foo",
+                headers: ["Content-Type": "application/json"],
+                body: ByteBuffer(string: #"{"Image":"whatever:latest","StopSignal":"BOGUS"}"#)
+            ) { res async in
+                #expect(res.status == .badRequest)
+                #expect(res.body.string.contains(#"\"foo\": unknown operating system or architecture: invalid argument"#))
+            }
+        }
+    }
+
+    @Test("A valid platform passes, failing later only at the image check")
+    func validPlatformPasses() async throws {
+        try await withCreateRouteApp(maxBodySize: "64mb") { app in
+            try await app.testing().test(
+                .POST, "/v1.51/containers/create?platform=linux/amd64",
+                headers: ["Content-Type": "application/json"],
+                body: ByteBuffer(string: #"{"Image":"socktainer-nonexistent-test-image:missing"}"#)
+            ) { res async in
+                expectReachedImageStage(res)
+            }
+        }
+    }
+}
+
 @Suite("ContainerCreateRoute.shmSizeBytes")
 struct ShmSizeBytesTests {
 

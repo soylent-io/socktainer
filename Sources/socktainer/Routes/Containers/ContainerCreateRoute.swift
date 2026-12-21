@@ -79,9 +79,6 @@ extension ContainerCreateRoute {
 
             let containerName = query.name
 
-            // use platform "" if not provided
-            let containerPlatform = (query.platform?.isEmpty == false) ? query.platform! : "linux/\(Arch.hostArchitecture().rawValue)"
-
             // `collect()` with no max silently caps at Vapor's 1<<14 (16 KB)
             // default — `defaultMaxBodySize` is only consulted by Vapor's
             // registered-route collection, which the RegexRouter bypasses. A
@@ -102,6 +99,8 @@ extension ContainerCreateRoute {
                 // Malformed JSON is bad client input, not a server fault — 400, not 500.
                 throw Abort(.badRequest, reason: "Invalid JSON request body")
             }
+            // moby parses the platform right after the body, before any other check.
+            var requestedPlatform = try mobyPlatform(query: query.platform) ?? Platform(arch: Arch.hostArchitecture().rawValue, os: "linux")
 
             req.logger.info("Creating container for image: \(body.Image)")
 
@@ -162,9 +161,6 @@ extension ContainerCreateRoute {
             guard ManagedContainer.nameValid(id) else {
                 throw Abort(.badRequest, reason: "invalid container name: \(id)")
             }
-
-            // Validate the requested platform only if provided
-            var requestedPlatform = try Platform(from: containerPlatform)
 
             // Check if image exists locally; resolve an image ID to its reference
             let imageReference: String

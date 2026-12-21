@@ -1,140 +1,98 @@
 import ContainerAPIClient
 import ContainerBuild
 import ContainerPersistence
-import ContainerResource
-import ContainerizationOS
 import Foundation
-import Logging
 import Testing
 import Vapor
 import VaporTesting
 
 @testable import socktainer
 
-/// `POST /build?platform=` used to be parsed with `try!`, so a value `Platform(from:)` rejects crashed the daemon. That
-/// included a lone OS or architecture (`linux`, `amd64`), which moby accepts because containerd's `platforms.Parse`
-/// fills in the other half. moby answers 400 only for what containerd cannot parse.
-@Suite("BuildRoute.requestedPlatform")
-struct BuildRequestedPlatformTests {
-
-    @Test("An empty platform is the host's Linux platform")
-    func emptyIsHost() throws {
-        let platform = try BuildRoute.requestedPlatform("")
-        #expect(platform.os == "linux")
-        #expect(platform.architecture == Platform.current.architecture)
-    }
-
-    @Test("A valid platform is parsed")
-    func validPlatform() throws {
-        let platform = try BuildRoute.requestedPlatform("linux/amd64")
-        #expect(platform.os == "linux")
-        #expect(platform.architecture == "amd64")
-    }
-
-    @Test(
-        "A lone architecture is Linux on that architecture, as containerd parses it",
-        arguments: [("amd64", "amd64"), ("x86_64", "amd64"), ("AMD64", "amd64"), ("aarch64", "arm64"), ("arm64", "arm64")])
-    func loneArchitecture(value: String, architecture: String) throws {
-        let platform = try BuildRoute.requestedPlatform(value)
-        #expect(platform.os == "linux")
-        #expect(platform.architecture == architecture)
-    }
-
-    @Test(
-        "Lone 32-bit ARM aliases get containerd's variants",
-        arguments: [("armel", "v6"), ("armhf", "v7"), ("arm", "v7")])
-    func loneArmVariant(value: String, variant: String) throws {
-        let platform = try BuildRoute.requestedPlatform(value)
-        #expect(platform.os == "linux")
-        #expect(platform.architecture == "arm")
-        #expect(platform.variant == variant)
-    }
-
-    @Test("A lone OS is that OS on the host architecture, as containerd parses it")
-    func loneOperatingSystem() throws {
-        let platform = try BuildRoute.requestedPlatform("linux")
-        #expect(platform.os == "linux")
-        #expect(platform.architecture == Platform.current.architecture)
-    }
-
-    @Test("A platform that does not parse is a 400", arguments: ["bogus", "bogus/amd64", "linux/"])
-    func malformedIsBadRequest(platform: String) {
-        let error = #expect(throws: Abort.self) { try BuildRoute.requestedPlatform(platform) }
-        #expect(error?.status == .badRequest)
-    }
+private struct UnreachableBuilder: ClientBuilderProtocol {
+    struct Unreachable: Error {}
+    func ensureReachable(timeout: Duration, retryInterval: Duration, logger: Logger) async throws { throw Unreachable() }
+    func connect(timeout: Duration, retryInterval: Duration, logger: Logger) async throws -> Builder { throw Unreachable() }
+    func prune(_ request: BuilderPruneRequest, logger: Logger) async throws -> BuilderPruneResult { throw Unreachable() }
+    func diskUsage(logger: Logger) async throws -> [BuilderCacheRecord] { throw Unreachable() }
 }
 
-@Suite("BuildRoute — platform query on POST /build")
-struct BuildRoutePlatformQueryTests {
+/// `try! Platform(from:)` on the build `platform` query crashed the daemon on
+/// `docker build --platform foo`; moby answers 400.
+@Suite("Build platform parsing")
+struct BuildPlatformTests {
+    @Test(
+        "Bad platforms are a 400 with moby's text",
+        arguments: [
+            ("foo", #""foo": unknown operating system or architecture: invalid argument"#),
+            ("linux/*", #""linux/*": wildcards not yet supported: invalid argument"#),
+            ("linux/arm64/v8/x", #""linux/arm64/v8/x": cannot parse platform specifier: invalid argument"#),
+            (
+                "linux/",
+                #""" is an invalid component of "linux/": platform specifier component must match "^[A-Za-z0-9_.-]+$": invalid argument"#
+            ),
+            (
+                "/arm64",
+                #""" is an invalid OS component of "/arm64": OSAndVersion specifier component must match "^([A-Za-z0-9_-]+)(?:\(([A-Za-z0-9_.-]*)\))?$": invalid argument"#
+            ),
+        ])
+    func rejects(specifier: String, message: String) {
+        #expect {
+            try mobyPlatform(specifier)
+        } throws: { error in
+            let abort = error as? Abort
+            return abort?.status == .badRequest && abort?.reason == message
+        }
+    }
 
-    private func withRoute(test: @escaping (Application) async throws -> Void) async throws {
-        try await withApp(configure: { app in
-            app.middleware.use(ErrorMiddleware.default(environment: app.environment))
-        }) { app in
+    @Test("A platform the Apple parser refuses is a 400")
+    func appleParserRefusal() {
+        #expect {
+            try mobyPlatform("linux/arm64/v9")
+        } throws: { error in
+            (error as? Abort)?.status == .badRequest
+        }
+    }
+
+    @Test(
+        "Valid platforms parse, filling in what moby fills in",
+        arguments: [
+            ("linux", "linux/\(Arch.hostArchitecture().rawValue)"),
+            ("amd64", "linux/amd64"),
+            ("x86_64", "linux/amd64"),
+            ("Linux/arm64", "linux/arm64"),
+            ("linux/arm64/v8", "linux/arm64"),
+            // containerd lowercases the architecture too.
+            ("linux/AMD64", "linux/amd64"),
+            ("AMD64", "linux/amd64"),
+        ])
+    func parses(specifier: String, expected: String) throws {
+        let platform = try mobyPlatform(specifier)
+        let want = try Platform(from: expected)
+        #expect(platform.os == want.os)
+        #expect(platform.architecture == want.architecture)
+    }
+
+    @Test("armel is arm/v6, as containerd's normalizeArch makes it", arguments: ["armel", "linux/armel", "linux/armel/v7"])
+    func armel(specifier: String) throws {
+        let platform = try mobyPlatform(specifier)
+        #expect(platform.architecture == "arm")
+        #expect(platform.variant == "v6")
+    }
+
+    @Test("A bad platform is refused before the build starts")
+    func routeRejects() async throws {
+        try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)
             app.setRegexRouter(regexRouter)
             regexRouter.installMiddleware(on: app)
+            app.middleware.use(ErrorMiddleware.default(environment: app.environment))
             try app.register(
                 collection: BuildRoute(
-                    client: NoopContainerClient(),
-                    builderClient: UnreachableBuilderClient(),
-                    systemConfig: ContainerSystemConfig()
-                ))
-            try await test(app)
-        }
-    }
-
-    @Test("A malformed platform is rejected with 400 instead of crashing the daemon")
-    func malformedPlatformIs400() async throws {
-        try await withRoute { app in
-            try await app.testing().test(.POST, "/v1.51/build?platform=bogus") { res async in
+                    client: StaticSnapshotClientMock(snapshot: nil), builderClient: UnreachableBuilder(),
+                    systemConfig: ContainerSystemConfig()))
+            try await app.testing().test(.POST, "/v1.51/build?platform=foo") { res async in
                 #expect(res.status == .badRequest)
             }
         }
-    }
-
-    @Test("A valid platform still reaches the builder check")
-    func validPlatformReachesBuilder() async throws {
-        try await withRoute { app in
-            try await app.testing().test(.POST, "/v1.51/build?platform=linux/amd64") { res async in
-                #expect(res.status == .serviceUnavailable)
-            }
-        }
-    }
-}
-
-/// The builder is never reachable, so a request that passes validation stops at the reachability check with a 503.
-private struct UnreachableBuilderClient: ClientBuilderProtocol {
-    struct Unreachable: Error {}
-
-    func ensureReachable(timeout: Duration, retryInterval: Duration, logger: Logger) async throws {
-        throw Unreachable()
-    }
-    func connect(timeout: Duration, retryInterval: Duration, logger: Logger) async throws -> Builder {
-        fatalError("not exercised: the reachability check fails first")
-    }
-    func prune(_ request: BuilderPruneRequest, logger: Logger) async throws -> BuilderPruneResult {
-        fatalError("not exercised by this test")
-    }
-    func diskUsage(logger: Logger) async throws -> [BuilderCacheRecord] {
-        fatalError("not exercised by this test")
-    }
-}
-
-/// The build route never reaches the container backend in these tests.
-private struct NoopContainerClient: ClientContainerProtocol {
-    func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [] }
-    func getContainer(id: String) async throws -> ContainerSnapshot? { nil }
-    func enforceContainerRunning(container: ContainerSnapshot) throws {}
-    func start(id: String, detachKeys: String?) async throws {}
-    func stop(id: String, signal: String?, timeout: Int?) async throws {}
-    func restart(id: String, signal: String?, timeout: Int?) async throws {}
-    func kill(id: String, signal: String?) async throws {}
-    func delete(id: String) async throws {}
-    func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait {
-        RESTContainerWait(statusCode: 0)
-    }
-    func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64) {
-        ([], 0)
     }
 }

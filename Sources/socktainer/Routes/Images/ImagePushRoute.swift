@@ -40,17 +40,7 @@ extension ImagePushRoute {
 
             let reference = try resolvedReference(imageName: imageName, tag: query.tag)
 
-            // Parse platform if provided
-            let platform: Platform?
-            if let platformString = query.platform, !platformString.isEmpty {
-                do {
-                    platform = try platformOrThrow(platformString)
-                } catch {
-                    throw Abort(.badRequest, reason: "invalid platform: \(platformString)")
-                }
-            } else {
-                platform = nil
-            }
+            let platform = try mobyJSONPlatform(query: query.platform)
 
             let response = Response()
             response.headers.add(name: .contentType, value: "application/json")
