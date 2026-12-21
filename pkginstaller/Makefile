@@ -3,6 +3,8 @@ SHELL := bash
 
 # Configuration variables
 BUILD_VERSION ?= 0.0.0-dev
+# Package version: the tag without its leading "v".
+PKG_VERSION = $(patsubst v%,%,$(BUILD_VERSION))
 PKG_NAME := socktainer-installer.pkg
 APPLE_APPLICATION_ID ?= -
 APPLE_PRODUCT_ID ?= mock
@@ -12,6 +14,9 @@ NOTARIZE_USERNAME ?=
 NOTARIZE_PASSWORD ?=
 NOTARIZE_TEAM ?=
 INSTALL_PREFIX ?= /opt/socktainer
+SOCKTAINER_BINARY ?= ../.build/release/socktainer
+# Installer host architectures: the binary's slices, comma-separated.
+HOST_ARCHITECTURES ?= $(shell lipo -archs $(SOCKTAINER_BINARY) 2>/dev/null | tr ' ' ,)
 SIGNING_KEYCHAIN ?=
 
 # Directory structure
@@ -41,34 +46,40 @@ setup: $(BUILD_DIR) $(RESOURCES_DIR) $(SCRIPTS_DIR)
 	@mkdir -p $(OUT_DIR)
 	@mkdir -p $(TMP_DIR)
 
+# Generated files depend on make variables: regenerate them on every run.
+.PHONY: FORCE
+FORCE:
+
 .PHONY: resources
 resources: setup $(BUILD_DIR)/Distribution $(RESOURCES_DIR)/welcome.html $(RESOURCES_DIR)/conclusion.html
 
-$(BUILD_DIR)/Distribution: Resources/Distribution.in | $(BUILD_DIR)
+$(BUILD_DIR)/Distribution: Resources/Distribution.in FORCE | $(BUILD_DIR)
 	@echo "Generating Distribution file..."
-	@sed -e 's|__VERSION__|$(BUILD_VERSION)|g' \
+	@test -n "$(HOST_ARCHITECTURES)" || { echo "Error: no architectures in $(SOCKTAINER_BINARY)"; exit 1; }
+	@sed -e 's|__VERSION__|$(PKG_VERSION)|g' \
+	     -e 's|__HOST_ARCHITECTURES__|$(HOST_ARCHITECTURES)|g' \
 	     -e 's|__INSTALL_PREFIX__|$(INSTALL_PREFIX)|g' $< > $@
 	@echo "Generated Distribution file (size: $$(wc -c < $@) bytes)"
 
-$(RESOURCES_DIR)/welcome.html: Resources/welcome.html.in | $(RESOURCES_DIR)
+$(RESOURCES_DIR)/welcome.html: Resources/welcome.html.in FORCE | $(RESOURCES_DIR)
 	@echo "Generating welcome.html..."
-	@sed -e 's|__VERSION__|$(BUILD_VERSION)|g' \
+	@sed -e 's|__VERSION__|$(PKG_VERSION)|g' \
 	     -e 's|__INSTALL_PREFIX__|$(INSTALL_PREFIX)|g' $< > $@
 
-$(RESOURCES_DIR)/conclusion.html: Resources/conclusion.html.in | $(RESOURCES_DIR)
+$(RESOURCES_DIR)/conclusion.html: Resources/conclusion.html.in FORCE | $(RESOURCES_DIR)
 	@echo "Generating conclusion.html..."
-	@sed -e 's|__VERSION__|$(BUILD_VERSION)|g' \
+	@sed -e 's|__VERSION__|$(PKG_VERSION)|g' \
 	     -e 's|__INSTALL_PREFIX__|$(INSTALL_PREFIX)|g' $< > $@
 
 .PHONY: scripts
 scripts: setup $(SCRIPTS_DIR)/preinstall $(SCRIPTS_DIR)/postinstall
 
-$(SCRIPTS_DIR)/preinstall: Resources/scripts/preinstall.in | $(SCRIPTS_DIR)
+$(SCRIPTS_DIR)/preinstall: Resources/scripts/preinstall.in FORCE | $(SCRIPTS_DIR)
 	@echo "Generating preinstall script..."
 	@sed -e 's|__INSTALL_PREFIX__|$(INSTALL_PREFIX)|g' $< > $@
 	@chmod +x $@
 
-$(SCRIPTS_DIR)/postinstall: Resources/scripts/postinstall.in | $(SCRIPTS_DIR)
+$(SCRIPTS_DIR)/postinstall: Resources/scripts/postinstall.in FORCE | $(SCRIPTS_DIR)
 	@echo "Generating postinstall script..."
 	@sed -e 's|__INSTALL_PREFIX__|$(INSTALL_PREFIX)|g' $< > $@
 	@chmod +x $@
@@ -76,11 +87,11 @@ $(SCRIPTS_DIR)/postinstall: Resources/scripts/postinstall.in | $(SCRIPTS_DIR)
 .PHONY: copy-binary
 copy-binary: setup
 	@echo "Copying socktainer binary..."
-	@if [ ! -f "../.build/release/socktainer" ]; then \
-		echo "Error: socktainer binary not found. Run 'make release' in the parent directory first."; \
+	@if [ ! -f "$(SOCKTAINER_BINARY)" ]; then \
+		echo "Error: $(SOCKTAINER_BINARY) not found. Run 'make release' in the parent directory first."; \
 		exit 1; \
 	fi
-	@cp ../.build/release/socktainer $(PACKAGE_ROOT)$(INSTALL_PREFIX)/bin/
+	@cp $(SOCKTAINER_BINARY) $(PACKAGE_ROOT)$(INSTALL_PREFIX)/bin/socktainer
 	@chmod +x $(PACKAGE_ROOT)$(INSTALL_PREFIX)/bin/socktainer
 
 .PHONY: sign-binary
@@ -96,10 +107,10 @@ component-pkg: sign-binary scripts
 	@echo "Creating component package..."
 	@pkgbuild --root $(PACKAGE_ROOT) \
 		--identifier io.github.socktainer \
-		--version $(BUILD_VERSION) \
+		--version $(PKG_VERSION) \
 		--install-location / \
 		--scripts $(SCRIPTS_DIR) \
-		--ownership preserve \
+		--ownership recommended \
 		$(OUT_DIR)/socktainer.pkg
 
 .PHONY: product-pkg
@@ -176,6 +187,8 @@ help:
 	@echo "  APPLE_ID_PASSWORD=<pass>  - App-specific password for notarization"
 	@echo "  APPLE_TEAM_ID=<team_id>   - Team ID for notarization"
 	@echo "  INSTALL_PREFIX=/path      - Installation prefix (default: $(INSTALL_PREFIX))"
+	@echo "  SOCKTAINER_BINARY=/path   - Binary to package (default: $(SOCKTAINER_BINARY))"
+	@echo "  HOST_ARCHITECTURES=a,b    - Installer host architectures (default: the binary's slices)"
 	@echo ""
 	@echo "Example signed build:"
 	@echo "  make APPLE_APPLICATION_ID='Developer ID Application: Your Name' \\"

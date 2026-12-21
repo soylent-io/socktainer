@@ -4,7 +4,10 @@
     <welcome file="welcome.html"/>
     <conclusion file="conclusion.html"/>
     <pkg-ref id="io.github.socktainer"/>
-    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+    <allowed-os-versions>
+        <os-version min="26.0"/>
+    </allowed-os-versions>
+    <options customize="never" require-scripts="false" hostArchitectures="__HOST_ARCHITECTURES__"/>
     <choices-outline>
         <line choice="default">
             <line choice="io.github.socktainer"/>
