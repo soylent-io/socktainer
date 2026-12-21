@@ -64,7 +64,7 @@ struct RESTBuildQuery: Vapor.Content {
         self.nocache = false
         self.rm = true
         self.forcerm = false
-        self.platform = "linux/arm64"
+        self.platform = ""
         self.target = ""
         self.outputs = ""
         self.version = "1"
@@ -346,7 +346,7 @@ extension BuildRoute {
             let noCache = query.nocache!
             let pull = query.pull.map { ["1", "true", "yes", "on"].contains($0.lowercased()) } ?? false
             let target = query.target!
-            let platform = try requestedPlatformOrHost(query.platform)
+            let platform = try mobyPlatform(query: query.platform) ?? currentPlatform()
             let memory = query.memory ?? 2_048_000_000  // 2GB default
 
             do {

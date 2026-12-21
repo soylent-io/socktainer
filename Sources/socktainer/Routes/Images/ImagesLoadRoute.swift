@@ -20,16 +20,7 @@ extension ImagesLoadRoute {
             let query = try req.query.decode(RESTImageLoadQuery.self)
             let quiet = query.quiet ?? false
 
-            let platform: Platform
-            if let platformString = query.platform, !platformString.isEmpty {
-                do {
-                    platform = try platformOrThrow(platformString)
-                } catch {
-                    throw Abort(.badRequest, reason: "invalid platform: \(platformString)")
-                }
-            } else {
-                platform = currentPlatform()
-            }
+            let platform = try mobyJSONPlatform(query: query.platform) ?? currentPlatform()
 
             let response = Response()
             response.headers.add(name: .contentType, value: "application/json")

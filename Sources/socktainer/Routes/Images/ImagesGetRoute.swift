@@ -41,7 +41,7 @@ struct ImagesGetRoute: RouteCollection {
             throw Abort(.badRequest, reason: "multiple platform parameters not supported")
         }
         let platformString = try? req.query.get(String.self, at: "platform")
-        let platform = try requestedPlatform(platformString)
+        let platform = try mobyJSONPlatform(query: platformString)
 
         guard let appleContainerAppSupportUrl = req.application.storage[AppleContainerAppSupportUrlKey.self] else {
             throw Abort(.internalServerError, reason: "AppleContainerAppSupportUrl not configured")
