@@ -1,5 +1,5 @@
 {
-  "originHash" : "56ba6db50b7049d93ddaa8f650c2b5b6fe2d19c38920c7d30803443156c2a646",
+  "originHash" : "2e38a5853290db228f0ebb98c63305c339c61aae30dab628545cb590de69798a",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -31,19 +31,19 @@
     {
       "identity" : "container",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/container.git",
+      "location" : "https://github.com/soylent-io/container.git",
       "state" : {
-        "revision" : "762220b3d13518565d5388996175ecc41b05d2f7",
-        "version" : "1.8.0"
+        "revision" : "86c6960e2f3b69fc44c4c92dc12bc77e5f885fa6",
+        "version" : "1.8.0-multiarch.14"
       }
     },
     {
       "identity" : "containerization",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/apple/containerization.git",
+      "location" : "https://github.com/soylent-io/containerization.git",
       "state" : {
-        "revision" : "a483ade31353f8c61f7ce68582cc51a0f1b06c5b",
-        "version" : "0.60.1"
+        "revision" : "74f44e4fa6ea0d88bb68e27e0e485b36ca090730",
+        "version" : "0.60.1-multiarch.14"
       }
     },
     {
@@ -58,10 +58,10 @@
     {
       "identity" : "dns-forwarder",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/socktainer/dns-forwarder.git",
+      "location" : "https://github.com/soylent-io/dns-forwarder.git",
       "state" : {
-        "revision" : "07a861b754bcc6e7b749d149178054d215941faa",
-        "version" : "0.2.0"
+        "revision" : "5a60b7e87fd390b83b4aba0879c7b1eb7280819f",
+        "version" : "0.2.0-multiarch.1"
       }
     },
     {

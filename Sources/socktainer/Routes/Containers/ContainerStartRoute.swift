@@ -76,7 +76,9 @@ extension ContainerStartRoute {
                 // Something is missing: the container (removed since the lookup above, or
                 // lost by a failed pre-start rebuild), or something it needs, such as its
                 // network or the default kernel. Checked before an AutoRemove cleanup.
-                let gone = ContainerStartRoute.isNotFound(error) ? await ContainerStartRoute.lookup(container.id, client: client) == .gone : false
+                // container removes an --rm one itself when its process does not start (127, 126).
+                let missing = ContainerStartRoute.isNotFound(error) && ContainerStartRoute.startFailureExitCode(error) == ContainerStartRoute.unknownExitCode
+                let gone = missing ? await ContainerStartRoute.lookup(container.id, client: client) == .gone : false
                 await ContainerStartRoute.handleFailedStart(
                     container: container, codeGeneration: codeGeneration, client: client, req: req)
                 if gone { throw Abort(.notFound, reason: "No such container: \(id)") }

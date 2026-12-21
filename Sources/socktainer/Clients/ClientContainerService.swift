@@ -631,7 +631,7 @@ struct ClientContainerService: ClientContainerProtocol {
                     // Before the lookup: a stop that ended since shows in it.
                     let stopping = await gate.isStopping(id: id)
                     let container = try await steps.lookupForStart(id: id)
-                    guard container.status.isActive else { break }
+                    guard container.status.isActiveOrStopping else { break }
                     let run = await ContainerExitCodeStore.shared.runningRun(id: id, startedAt: container.startedDate)
                     if run == .exiting, tries > 0 {
                         tries -= 1
@@ -685,7 +685,7 @@ struct ClientContainerService: ClientContainerProtocol {
             return try await steps.admission.withSlot {
                 // It may have been removed, or its name reused, during these waits.
                 let container = try await steps.lookupForStart(id: id)
-                let wasRunning = container.status.isActive
+                let wasRunning = container.status.isActiveOrStopping
                 if wasRunning {
                     // The stopped run's observer must not act on its exit, but goes on if the stop fails.
                     await ContainerRestartState.shared.suspendRun(id: id)
@@ -778,14 +778,12 @@ struct ClientContainerService: ClientContainerProtocol {
         let attached = await PendingAttachStart.shared.claim(containerId: containerId)
 
         var booted: (any ClientProcess)?
-        var handedOver = false
         do {
             try await steps.prepare(container)
             try? await RestartPolicyOverrideStore.shared.recordStartIntent(id: hexId)
-            // `bootstrap` closes the ends it is given before anything can fail in it; closing
-            // them again could close a reused fd.
-            handedOver = true
-            let process = try await steps.bootstrap(attached?.stdioArray ?? [nil, nil, nil])
+            let process = try await (attached ?? StdioPipes(stdin: nil, stdout: nil, stderr: nil)).handOff { stdio in
+                try await steps.bootstrap(stdio)
+            }
             booted = process
             try await steps.beforeStart(containerId)
             try await process.start()
@@ -794,7 +792,8 @@ struct ClientContainerService: ClientContainerProtocol {
             var runs = isBenignStartRace(error)
             if !runs { runs = await steps.runsAfterFailure(id: containerId) }
             if !runs || booted == nil, let attached {
-                if handedOver { attached.closeAfterHandoff() } else { attached.closeAll() }
+                // `handOff` closed them all if `bootstrap` failed; closing them again does nothing.
+                if booted == nil { attached.closeAll() } else { attached.closeAfterHandoff() }
                 await PendingAttachStart.shared.finish(containerId: containerId, result: .failure(error))
             }
             guard runs else {
@@ -865,7 +864,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 record: {
                     // Mark before the runtime call: a stop that throws because the VM
                     // already died on its own still suppresses auto-restart for that exit.
-                    try? await RestartPolicyOverrideStore.shared.recordStopIntent(id: hexId, hasStarted: container.status.isActive)
+                    try? await RestartPolicyOverrideStore.shared.recordStopIntent(id: hexId, hasStarted: container.status.isActiveOrStopping)
                     await ContainerRestartState.shared.markExplicitlyStopped(id: container.id)
                 },
                 operation: operation,

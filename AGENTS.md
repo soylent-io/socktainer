@@ -101,36 +101,30 @@ Tests are in `Tests/socktainerTests/`. The PR CI (`pr-check.yaml`) runs: format 
 
 **Never use Foundation's `Pipe()` when passing fds to `ContainerClient.createProcess(stdio:)` or `ContainerClient.bootstrap(id:stdio:)`.**
 
-These APIs dup the passed fds into the container and then **immediately close the parent copies**. `Pipe()` does not know about this external close — its `deinit` later calls `close()` again on the same fd, which may now be a recycled NIO socket. The double-close corrupts NIO's fd table, causing `writev`/`kevent` EBADF crashes under concurrent load (issue #107).
+Since container 1.8.0-multiarch.9, a successful call closes the passed fds and a failed one leaves them open and owned by the caller (before .9 they were closed as the request was built, even when the call then failed). A second close of a closed number (`Pipe()`'s `deinit`, a stray `closeAll()`) may hit a recycled NIO socket and corrupt NIO's fd table, causing `writev`/`kevent` EBADF crashes under concurrent load (issue #107).
 
-**Use `StdioPipes`** (centralized allocation and cleanup, `Sources/socktainer/Utilities/DockerConnectionUtility.swift`):
+**Use `StdioPipes.handOff`** (`Sources/socktainer/Utilities/DockerConnectionUtility.swift`). The call gets its stdio as an argument; a `withClient` retry sends the same, still open fds. When the call returns, Apple has closed the passed ends; when it throws, `handOff` closes all six:
 
 ```swift
 guard let pipes = StdioPipes.make([.stdin, .stdout, .stderr]) else {  // or make(.all)
     throw Abort(.internalServerError, reason: "Failed to create I/O pipes")
 }
-let process: ClientProcess
-do {
-    process = try await ContainerClient().createProcess(..., stdio: pipes.stdioArray)
-} catch {
-    pipes.closeAll()           // Apple never took ownership — close all 6 fds
-    throw error
+let process = try await pipes.handOff { stdio in
+    try await ContainerClient().createProcess(..., stdio: stdio)  // or withClient { $0.bootstrap(id:stdio: stdio) }
 }
 do {
     try await process.start()
 } catch {
-    pipes.closeAfterHandoff()  // Apple owns stdin.read, stdout.write, stderr.write
+    pipes.closeAfterHandoff()  // closes stdin.write, stdout.read, stderr.read
     throw error
 }
 // Success — use pipes.stdout?.read, pipes.stderr?.read, pipes.stdin?.write in tasks
 ```
 
-`StdioPipes.make()` handles EMFILE internally (closes any partially-allocated pipes and returns `nil`). `closeAll()` is for createProcess-failure; `closeAfterHandoff()` is for start-failure. `ProcessPipe` (the single-pipe primitive) exists for unusual cases requiring finer control.
+A caller whose readers already own the read ends (GuestCommand drains them before launching) passes `handOff(onFailure: .passedEnds)`, which closes only the passed ends. `closeAll()` is for pipes never handed off (e.g. a parked attach that never started). `stdioArray` is private, so the stdio can only reach Apple through `handOff`. `StdioPipes.make()` handles EMFILE internally (closes any partially-allocated pipes and returns `nil`); always use it with `guard let`.
 
-Ownership contract:
-- **stdout/stderr**: pass `.write` via `StdioPipes.stdioArray` — Apple closes it. Caller closes `.read`.
-- **stdin**: pass `.read` via `StdioPipes.stdioArray` — Apple closes it. Caller closes `.write`.
-- Always use `StdioPipes.make()` with `guard let` — pipe exhaustion returns nil and yields a clean HTTP error.
+- **stdout/stderr**: the container gets `.write`. Caller closes `.read`.
+- **stdin**: the container gets `.read`. Caller closes `.write`.
 - `make test` runs `make lint-pipes` which rejects `= Pipe()` in non-registry source files.
 
 ## Security

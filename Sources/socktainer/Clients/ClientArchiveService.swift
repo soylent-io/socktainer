@@ -792,21 +792,15 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
         let process: ClientProcess
         do {
-            process = try await ContainerClient().createProcess(
-                containerId: container.id,
-                processId: UUID().uuidString.lowercased(),
-                configuration: processConfig,
-                stdio: pipes.stdioArray
-            )
+            process = try await pipes.launch { stdio in
+                try await ContainerClient().createProcess(
+                    containerId: container.id,
+                    processId: UUID().uuidString.lowercased(),
+                    configuration: processConfig,
+                    stdio: stdio
+                )
+            }
         } catch {
-            pipes.closeAll()
-            throw ClientArchiveError.operationFailed(
-                message: "Failed to exec file write into running container: \(error.localizedDescription)")
-        }
-        do {
-            try await process.start()
-        } catch {
-            pipes.closeAfterHandoff()
             throw ClientArchiveError.operationFailed(
                 message: "Failed to exec file write into running container: \(error.localizedDescription)")
         }
@@ -1045,20 +1039,15 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
         let process: ClientProcess
         do {
-            process = try await ContainerClient().createProcess(
-                containerId: container.id,
-                processId: UUID().uuidString.lowercased(),
-                configuration: launch.configuration,
-                stdio: pipes.stdioArray
-            )
+            process = try await pipes.launch { stdio in
+                try await ContainerClient().createProcess(
+                    containerId: container.id,
+                    processId: UUID().uuidString.lowercased(),
+                    configuration: launch.configuration,
+                    stdio: stdio
+                )
+            }
         } catch {
-            pipes.closeAll()
-            throw ClientArchiveError.operationFailed(message: "Failed to exec into running container: \(error.localizedDescription)")
-        }
-        do {
-            try await process.start()
-        } catch {
-            pipes.closeAfterHandoff()
             throw ClientArchiveError.operationFailed(message: "Failed to exec into running container: \(error.localizedDescription)")
         }
 

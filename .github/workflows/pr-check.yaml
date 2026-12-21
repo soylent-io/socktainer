@@ -145,8 +145,9 @@ jobs:
 
       - name: fetch apple container
         run: |
+          # The pinned container fork publishes per-arch installers.
           APPLE_CONTAINER_VERSION=$(python3 -c "import json; d=json.load(open('Package.resolved')); print([p['state']['version'] for p in d['pins'] if p['identity']=='container'][0])")
-          wget "https://github.com/apple/container/releases/download/${APPLE_CONTAINER_VERSION}/container-installer-unsigned.pkg" \
+          wget "https://github.com/soylent-io/container/releases/download/${APPLE_CONTAINER_VERSION}/container-${APPLE_CONTAINER_VERSION}-$(uname -m)-installer-signed.pkg" \
             -O container-installer-signed.pkg
 
       - name: install apple container

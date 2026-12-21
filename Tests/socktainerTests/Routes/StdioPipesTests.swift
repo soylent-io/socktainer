@@ -62,18 +62,24 @@ struct PipeFdOwnershipTests {
             pipes.closeAll()
         }
 
-        @Test("stdioArray ordering: stdin.read, stdout.write, stderr.write")
-        func stdioArrayHasCorrectOrdering() {
+        @Test("handOff stdio ordering: stdin.read, stdout.write, stderr.write")
+        func handOffStdioHasCorrectOrdering() async throws {
             guard let pipes = StdioPipes.make(.all) else {
                 Issue.record("StdioPipes.make() returned nil")
                 return
             }
-            let array = pipes.stdioArray
-            #expect(array.count == 3)
-            #expect(array[0] === pipes.stdin?.read)
-            #expect(array[1] === pipes.stdout?.write)
-            #expect(array[2] === pipes.stderr?.write)
-            pipes.closeAll()
+            defer { pipes.closeAfterHandoff() }
+            try pipes.stdin?.write.write(contentsOf: Data("i".utf8))
+            try pipes.stdin?.write.close()
+            try await pipes.handOff { stdio in
+                #expect(stdio.count == 3)
+                #expect(try stdio[0]?.readToEnd() == Data("i".utf8))
+                try stdio[1]?.write(contentsOf: Data("o".utf8))
+                try stdio[2]?.write(contentsOf: Data("e".utf8))
+                Self.closeLikeXPC(stdio)
+            }
+            #expect(try pipes.stdout?.read.readToEnd() == Data("o".utf8))
+            #expect(try pipes.stderr?.read.readToEnd() == Data("e".utf8))
         }
 
         @Test("closeAll() closes all six fds")
@@ -142,6 +148,97 @@ struct PipeFdOwnershipTests {
             Darwin.close(stdinRead)
             Darwin.close(stdoutWrite)
             Darwin.close(stderrWrite)
+        }
+
+        /// Closes what was sent, like Apple's `XPCMessage.set`.
+        private static func closeLikeXPC(_ sent: [FileHandle?]) {
+            for handle in sent { if let handle { Darwin.close(handle.fileDescriptor) } }
+        }
+
+        /// Since container 1.8.0-multiarch.9 a failed createProcess/bootstrap leaves the
+        /// fds it was sent open; handOff closes all six, each once.
+        @Test("handOff: a failed call leaves the passed ends to handOff, which closes all six")
+        func handOffFailureClosesAllSix() async {
+            guard let pipes = StdioPipes.make(.all) else {
+                Issue.record("StdioPipes.make() returned nil")
+                return
+            }
+            let all = [pipes.stdin, pipes.stdout, pipes.stderr].flatMap { [$0!.read.fileDescriptor, $0!.write.fileDescriptor] }
+            struct SendFailed: Error {}
+            do {
+                _ = try await pipes.handOff { stdio -> Int in
+                    for handle in stdio { #expect(Darwin.fcntl(handle!.fileDescriptor, F_GETFD) >= 0) }
+                    throw SendFailed()
+                }
+                Issue.record("handOff should rethrow")
+            } catch {}
+            for fd in all {
+                #expect(Darwin.fcntl(fd, F_GETFD) == -1, "fd \(fd) must be closed after a failed handOff")
+            }
+        }
+
+        /// GuestCommand reads `stdout.read` and `stderr.read` before it launches; their
+        /// readers close them.
+        @Test("handOff(onFailure: .passedEnds): a failed call closes only the passed ends")
+        func handOffFailureClosesPassedEnds() async {
+            guard let pipes = StdioPipes.make(.all) else {
+                Issue.record("StdioPipes.make() returned nil")
+                return
+            }
+            defer {
+                try? pipes.stdin?.write.close()
+                try? pipes.stdout?.read.close()
+                try? pipes.stderr?.read.close()
+            }
+            let passed = [pipes.stdin!.read, pipes.stdout!.write, pipes.stderr!.write].map(\.fileDescriptor)
+            let kept = [pipes.stdin!.write, pipes.stdout!.read, pipes.stderr!.read].map(\.fileDescriptor)
+            struct SendFailed: Error {}
+            do {
+                _ = try await pipes.handOff(onFailure: .passedEnds) { _ -> Int in throw SendFailed() }
+                Issue.record("handOff should rethrow")
+            } catch {}
+            for fd in passed { #expect(Darwin.fcntl(fd, F_GETFD) == -1, "passed fd \(fd) must be closed") }
+            for fd in kept { #expect(Darwin.fcntl(fd, F_GETFD) >= 0, "kept fd \(fd) must stay open") }
+        }
+
+        /// `withClient` retries a call on a stale XPC connection with the same arguments.
+        @Test("handOff: a retried call sends the same, still open fds")
+        func handOffRetrySendsOpenFds() async throws {
+            guard let pipes = StdioPipes.make([.stdout]) else {
+                Issue.record("StdioPipes.make() returned nil")
+                return
+            }
+            defer { pipes.closeAfterHandoff() }
+            try await pipes.handOff { stdio in
+                for _ in 0..<2 { #expect(Darwin.fcntl(stdio[1]!.fileDescriptor, F_GETFD) >= 0) }
+                try stdio[1]?.write(contentsOf: Data("x".utf8))
+                Self.closeLikeXPC(stdio)
+            }
+            #expect(try pipes.stdout?.read.readToEnd() == Data("x".utf8))
+        }
+
+        /// A successful call closes the passed ends; handOff must not close their numbers again.
+        @Test("handOff after a successful call closes no passed end twice, keeps the caller's ends")
+        func handOffSuccessClosesNothingTwice() async throws {
+            guard let pipes = StdioPipes.make(.all) else {
+                Issue.record("StdioPipes.make() returned nil")
+                return
+            }
+            let kept = [pipes.stdin?.write, pipes.stdout?.read, pipes.stderr?.read].compactMap { $0?.fileDescriptor }
+            var sentinels: [Int32] = []
+            try await pipes.handOff { stdio in
+                Self.closeLikeXPC(stdio)
+                // Reuse the numbers Apple just freed, as NIO would.
+                sentinels = (0..<3).map { _ in Darwin.open("/dev/null", O_RDONLY) }
+            }
+            for fd in sentinels {
+                #expect(Darwin.fcntl(fd, F_GETFD) >= 0, "fd \(fd) reused after Apple's close must stay open")
+                Darwin.close(fd)
+            }
+            for fd in kept {
+                #expect(Darwin.fcntl(fd, F_GETFD) >= 0, "caller end \(fd) must stay open")
+            }
+            pipes.closeAfterHandoff()
         }
     }
 

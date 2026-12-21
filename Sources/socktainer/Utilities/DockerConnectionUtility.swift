@@ -1,3 +1,4 @@
+import ContainerAPIClient
 import Foundation
 import Logging
 import NIOCore
@@ -39,11 +40,8 @@ public let sharedAllocator = ByteBufferAllocator()
 /// path is covered without manual per-fd calls. `ProcessPipe` is an
 /// implementation detail exposed only for testing the raw fd ownership contract.
 ///
-/// Ownership model:
-///   - stdout/stderr: pass `.write` to createProcess/bootstrap; Apple owns that close.
-///     Caller explicitly closes `.read` when the reader task finishes.
-///   - stdin: pass `.read` to createProcess/bootstrap; Apple owns that close.
-///     Caller explicitly closes `.write` when done writing.
+/// Ownership: `StdioPipes.handOff` passes `.write` (stdout/stderr) and `.read`
+/// (stdin), which a successful call closes; the caller closes the other ends.
 struct ProcessPipe: @unchecked Sendable {
     let read: FileHandle
     let write: FileHandle
@@ -62,29 +60,26 @@ struct ProcessPipe: @unchecked Sendable {
 /// allocation, validation, and cleanup that eliminates per-call-site boilerplate
 /// and prevents fd leaks on every error path.
 ///
-/// Ownership after `createProcess(stdio:)` / `bootstrap(id:stdio:)`:
-///   - Apple owns and will close: `stdin?.read`, `stdout?.write`, `stderr?.write`
-///   - Caller owns and must close: `stdin?.write`, `stdout?.read`, `stderr?.read`
+/// Pass the stdio to `createProcess(stdio:)` / `bootstrap(id:stdio:)` only through
+/// `handOff`. After it returns, the caller owns and must close `stdin?.write`,
+/// `stdout?.read`, `stderr?.read`.
 ///
 /// Usage pattern:
 /// ```swift
 /// guard let pipes = StdioPipes.make([.stdin, .stdout, .stderr]) else {
 ///     throw Abort(.internalServerError, reason: "Failed to create I/O pipes")
 /// }
-/// let process: ClientProcess
-/// do {
-///     process = try await ContainerClient().createProcess(..., stdio: pipes.stdioArray)
-/// } catch {
-///     pipes.closeAll()   // Apple never took ownership
-///     throw error
+/// let process = try await pipes.handOff { stdio in   // closes all six if it throws
+///     try await ContainerClient().createProcess(..., stdio: stdio)
 /// }
 /// do {
 ///     try await process.start()
 /// } catch {
-///     pipes.closeAfterHandoff()   // Apple owns the passed ends
+///     pipes.closeAfterHandoff()
 ///     throw error
 /// }
 /// ```
+/// `launch` does both, for a caller that treats the two failures alike.
 struct StdioPipes: @unchecked Sendable {
 
     /// Which stdio channels to allocate. Use as an OptionSet:
@@ -101,8 +96,51 @@ struct StdioPipes: @unchecked Sendable {
     let stdout: ProcessPipe?
     let stderr: ProcessPipe?
 
-    /// `[stdin.read, stdout.write, stderr.write]` — the array to pass to createProcess/bootstrap.
-    var stdioArray: [FileHandle?] { [stdin?.read, stdout?.write, stderr?.write] }
+    /// `[stdin.read, stdout.write, stderr.write]`, the ends the container gets.
+    private var stdioArray: [FileHandle?] { [stdin?.read, stdout?.write, stderr?.write] }
+
+    /// What `handOff` closes when its call throws.
+    enum HandOffCleanup {
+        /// All six ends.
+        case all
+        /// Only the ends passed to the call, for a caller whose readers already own
+        /// `stdout?.read` and `stderr?.read` and close them themselves.
+        case passedEnds
+    }
+
+    /// Runs `createProcess`/`bootstrap` with the ends the container gets.
+    /// Since container 1.8.0-multiarch.9 a successful call closes the passed ends
+    /// and a failed one leaves them open and ours, so a `withClient` retry can send
+    /// them again. When `call` throws, `onFailure` says which are closed here.
+    func handOff<T>(
+        onFailure cleanup: HandOffCleanup = .all, _ call: (_ stdio: [FileHandle?]) async throws -> T
+    ) async throws -> T {
+        do {
+            return try await call(stdioArray)
+        } catch {
+            switch cleanup {
+            case .all:
+                closeAll()
+            case .passedEnds:
+                try? stdin?.read.close()
+                try? stdout?.write.close()
+                try? stderr?.write.close()
+            }
+            throw error
+        }
+    }
+
+    /// Creates a process with `create` (`handOff`) and starts it. When either throws, no end is left open.
+    func launch(_ create: (_ stdio: [FileHandle?]) async throws -> ClientProcess) async throws -> ClientProcess {
+        let process = try await handOff(create)
+        do {
+            try await process.start()
+        } catch {
+            closeAfterHandoff()
+            throw error
+        }
+        return process
+    }
 
     /// Allocates pipes for the requested channels. Returns `nil` (and closes any
     /// partially-allocated pipes) if any required pipe cannot be created (EMFILE).
@@ -147,8 +185,7 @@ struct StdioPipes: @unchecked Sendable {
         return make(channels)
     }
 
-    /// Close all six fds. Use when createProcess/bootstrap has NOT yet taken ownership
-    /// (e.g. the call threw before completing the dup).
+    /// Close all six fds, for pipes never passed to `handOff`.
     func closeAll() {
         try? stdin?.read.close()
         try? stdin?.write.close()
@@ -158,8 +195,7 @@ struct StdioPipes: @unchecked Sendable {
         try? stderr?.write.close()
     }
 
-    /// Close the fds we retain after createProcess/bootstrap has taken ownership:
-    /// `stdin?.write`, `stdout?.read`, `stderr?.read`.
+    /// Close the fds we retain after `handOff`: `stdin?.write`, `stdout?.read`, `stderr?.read`.
     ///
     /// Safe to call even when `stdin?.write` was already closed (e.g. pre-closed
     /// for non-interactive attach) — `FileHandle.close()` is idempotent on the
