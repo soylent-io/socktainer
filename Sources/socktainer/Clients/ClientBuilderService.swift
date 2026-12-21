@@ -181,7 +181,7 @@ struct ClientBuilderService: ClientBuilderProtocol {
         do {
             _ = try await ClientImage.fetch(
                 reference: builderImage,
-                platform: Platform(arch: "arm64", os: "linux", variant: "v8"),
+                platform: currentPlatform(),
                 scheme: RegistryScheme.scheme(forReference: builderImage, internalDnsDomain: containerSystemConfig.dns.domain),
                 containerSystemConfig: containerSystemConfig
             )

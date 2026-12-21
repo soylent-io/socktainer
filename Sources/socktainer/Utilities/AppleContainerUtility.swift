@@ -18,10 +18,11 @@ public func stripSubnetFromIP(_ ipAddress: String?) -> String? {
 /// Utility for checking Apple Container daemon version compatibility
 public struct AppleContainerVersionCheck {
 
-    /// Extracts a semantic version (e.g., 0.6.0) from a longer version string
+    /// Extracts a semantic version with an optional pre-release (e.g. 0.6.0, 1.7.1-multiarch.1)
+    /// from a longer version string
     static func extractSemver(from text: String) -> String? {
-        // Look for the first occurrence of X.Y.Z
-        let pattern = "\\b\\d+\\.\\d+\\.\\d+\\b"
+        // Look for the first occurrence of X.Y.Z[-pre]
+        let pattern = "\\b\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]*[0-9A-Za-z])?\\b"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         let range = NSRange(location: 0, length: text.utf16.count)
         guard let match = regex.firstMatch(in: text, options: [], range: range) else { return nil }
@@ -31,9 +32,70 @@ public struct AppleContainerVersionCheck {
         return nil
     }
 
+    /// A parsed `X.Y.Z[-pre]`, ordered by semver 2.0 precedence.
+    struct SemanticVersion: Comparable {
+        let core: [Int]
+        let preRelease: [String]
+
+        init?(_ text: String) {
+            let parts = text.split(separator: "-", maxSplits: 1)
+            let coreParts = parts.first?.split(separator: ".") ?? []
+            let core = coreParts.compactMap { Int($0) }
+            guard coreParts.count == 3, core.count == 3 else { return nil }
+            self.core = core
+            self.preRelease = parts.count > 1 ? parts[1].split(separator: ".", omittingEmptySubsequences: false).map(String.init) : []
+        }
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            if lhs.core != rhs.core { return lhs.core.lexicographicallyPrecedes(rhs.core) }
+            // A release outranks its pre-releases.
+            if lhs.preRelease.isEmpty || rhs.preRelease.isEmpty { return !lhs.preRelease.isEmpty && rhs.preRelease.isEmpty }
+            for (left, right) in zip(lhs.preRelease, rhs.preRelease) where left != right {
+                switch (Int(left), Int(right)) {
+                case (let left?, let right?): return left < right
+                case (.some, nil): return true
+                case (nil, .some): return false
+                case (nil, nil): return left < right
+                }
+            }
+            return lhs.preRelease.count < rhs.preRelease.count
+        }
+    }
+
+    /// How an installed Apple Container version relates to the one socktainer was built against.
+    enum Compatibility: Equatable {
+        /// The same version, or a newer one on the same `X.Y` and pre-release line
+        /// (`1.7.1-multiarch.8` for `1.7.1-multiarch.5`).
+        case compatible
+        /// A local build: `0.0.0` (no RELEASE_VERSION), a `git describe` version
+        /// (`<tag>-<n>-g<hash>`, `-dirty`) or no version at all (a bare commit hash).
+        case devBuild
+        case incompatible
+    }
+
+    /// Whether `semver` (as `extractSemver` returns it) is a local build: `0.0.0` or a
+    /// `git describe` version.
+    static func isDevBuild(_ semver: String) -> Bool {
+        semver == "0.0.0" || semver.contains(#/-(\d+-g[0-9a-f]+|dirty)$/#)
+    }
+
+    static func compatibility(of detectedText: String, required requiredText: String) -> Compatibility {
+        guard let detectedSemver = extractSemver(from: detectedText), !isDevBuild(detectedSemver),
+            let detected = SemanticVersion(detectedSemver)
+        else {
+            return .devBuild
+        }
+        guard let required = extractSemver(from: requiredText).flatMap(SemanticVersion.init) else {
+            return .incompatible
+        }
+        let sameLine = detected.core.prefix(2) == required.core.prefix(2) && detected.preRelease.first == required.preRelease.first
+        return sameLine && detected >= required ? .compatible : .incompatible
+    }
+
     /// Error types for version checking
     public enum VersionCheckError: Error, LocalizedError, Equatable {
         case incompatibleVersion(detected: String, expected: String)
+        case devBuild(detected: String, expected: String)
         case versionDetectionFailed(String)
         case appleContainerUnavailable
 
@@ -42,6 +104,9 @@ public struct AppleContainerVersionCheck {
             case .incompatibleVersion(let detected, let expected):
                 return
                     "Apple Container version mismatch: detected \(detected) but this socktainer binary requires \(expected). This version incompatibility will cause XPC connection errors. Skip the check using --no-check-compatibility flag."
+            case .devBuild(let detected, let expected):
+                return
+                    "Apple Container \(detected.isEmpty ? "(no version)" : detected) is a local build; this socktainer binary was built against \(expected)."
             case .versionDetectionFailed(let reason):
                 return "Failed to detect Apple Container version: \(reason)"
             case .appleContainerUnavailable:
@@ -59,20 +124,23 @@ public struct AppleContainerVersionCheck {
         }
     }
 
-    static func checkCompatibility(fetchAPIServerVersion: @Sendable () async throws -> String) async throws {
+    static func checkCompatibility(
+        requiredVersion requiredVersionFull: String = getAppleContainerVersion(),
+        fetchAPIServerVersion: @Sendable () async throws -> String
+    ) async throws {
         do {
             // Attempt to get version from Apple Container daemon
             let serverVersionFull = try await fetchAPIServerVersion()
             let serverVersion = extractSemver(from: serverVersionFull) ?? serverVersionFull
-
-            // Check if client and server versions are compatible
-            let requiredVersion = getAppleContainerVersion()
-            if requiredVersion != serverVersion {
+            let requiredVersion = extractSemver(from: requiredVersionFull) ?? requiredVersionFull
+            switch compatibility(of: serverVersionFull, required: requiredVersionFull) {
+            case .compatible:
+                print("✅ Apple Container server \(serverVersion) is compatible with client \(requiredVersion)")
+            case .devBuild:
+                throw VersionCheckError.devBuild(detected: serverVersionFull, expected: requiredVersion)
+            case .incompatible:
                 throw VersionCheckError.incompatibleVersion(detected: serverVersion, expected: requiredVersion)
             }
-
-            // Log the detected versions for debugging
-            print("✅ Apple Container versions match: client \(requiredVersion) == server \(serverVersion)")
 
         } catch let error as VersionCheckError {
             throw error
@@ -101,11 +169,15 @@ public struct AppleContainerVersionCheck {
 
     static func compatibilityAction(for error: VersionCheckError) -> CompatibilityAction {
         switch error {
-        case .incompatibleVersion:
+        case .incompatibleVersion, .devBuild:
+            let note =
+                if case .devBuild = error { "Continuing — make sure it includes the changes socktainer needs." } else {
+                    "Continuing anyway — most functionality works across nearby versions, but you may hit issues."
+                }
             return .proceedWithWarning(
                 "⚠️  Apple Container compatibility warning:\n"
                     + "   \(error.localizedDescription)\n"
-                    + "   Continuing anyway — most functionality works across nearby versions, but you may hit issues."
+                    + "   \(note)"
             )
         case .versionDetectionFailed, .appleContainerUnavailable:
             return .abort(

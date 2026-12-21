@@ -12,7 +12,7 @@ struct RosettaFallbackTests {
     @Test("retries when a pull finds no arm64 manifest")
     func pullWithoutArm64Manifest() {
         let error = ContainerizationError(.unsupported, message: "image sha256:abc does not support required platforms")
-        #expect(RosettaFallback.shouldRetryAsAmd64(error, requested: Self.arm64))
+        #expect(RosettaFallback.shouldRetryAsAmd64(error, requested: Self.arm64, host: Self.arm64))
     }
 
     // Apple Container 1.7.1: fetching an image already stored as amd64 (e.g. mcr.microsoft.com/mssql/server)
@@ -20,20 +20,28 @@ struct RosettaFallbackTests {
     @Test("retries when a stored image has no arm64 manifest")
     func storedImageWithoutArm64Manifest() {
         let error = ContainerizationError(.unsupported, message: "platform linux/arm64")
-        #expect(RosettaFallback.shouldRetryAsAmd64(error, requested: Self.arm64))
+        #expect(RosettaFallback.shouldRetryAsAmd64(error, requested: Self.arm64, host: Self.arm64))
     }
 
     @Test("does not retry when amd64 was requested")
     func amd64Requested() {
         let error = ContainerizationError(.unsupported, message: "platform linux/amd64")
-        #expect(!RosettaFallback.shouldRetryAsAmd64(error, requested: Self.amd64))
+        #expect(!RosettaFallback.shouldRetryAsAmd64(error, requested: Self.amd64, host: Self.arm64))
     }
 
     @Test("does not retry for unrelated errors")
     func unrelatedErrors() {
-        #expect(!RosettaFallback.shouldRetryAsAmd64(ContainerizationError(.notFound, message: "image not found"), requested: Self.arm64))
-        #expect(!RosettaFallback.shouldRetryAsAmd64(ContainerizationError(.unsupported, message: "unsupported media type"), requested: Self.arm64))
-        #expect(!RosettaFallback.shouldRetryAsAmd64(ContainerizationError(.internalError, message: "digest mismatch"), requested: Self.arm64))
+        #expect(!RosettaFallback.shouldRetryAsAmd64(ContainerizationError(.notFound, message: "image not found"), requested: Self.arm64, host: Self.arm64))
+        #expect(!RosettaFallback.shouldRetryAsAmd64(ContainerizationError(.unsupported, message: "unsupported media type"), requested: Self.arm64, host: Self.arm64))
+        #expect(!RosettaFallback.shouldRetryAsAmd64(ContainerizationError(.internalError, message: "digest mismatch"), requested: Self.arm64, host: Self.arm64))
+    }
+
+    @Test("does not retry on an amd64 host, which has no Rosetta")
+    func amd64Host() {
+        let pull = ContainerizationError(.unsupported, message: "image sha256:abc does not support required platforms")
+        let stored = ContainerizationError(.unsupported, message: "platform linux/arm64")
+        #expect(!RosettaFallback.shouldRetryAsAmd64(pull, requested: Self.arm64, host: Self.amd64))
+        #expect(!RosettaFallback.shouldRetryAsAmd64(stored, requested: Self.arm64, host: Self.amd64))
     }
 
     @Test("amd64 keeps the requested OS and drops the variant")

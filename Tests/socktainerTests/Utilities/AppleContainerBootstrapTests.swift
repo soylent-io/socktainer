@@ -181,6 +181,16 @@ struct AppleContainerBootstrapMismatchTests {
         #expect(message.contains("--no-auto-start"))
     }
 
+    @Test("a newer fork release or a local dev build is cleared to start the service", arguments: ["1.7.1-multiarch.8", "0.0.0", "1.7.1-multiarch.8-3-g12e3831"])
+    func compatibleOrDevBuildProceeds(cliVersion: String) {
+        let outcome = AppleContainerBootstrap.mismatchOutcome(
+            cliPath: "/usr/local/bin/container",
+            cliVersion: cliVersion,
+            expectedVersion: "1.7.1-multiarch.5"
+        )
+        #expect(outcome == nil)
+    }
+
     @Test("an unreadable CLI version keeps the previous behavior rather than refusing")
     func unknownVersionProceeds() {
         let outcome = AppleContainerBootstrap.mismatchOutcome(
