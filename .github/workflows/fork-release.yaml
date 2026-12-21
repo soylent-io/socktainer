@@ -1,0 +1,107 @@
+# Fork release: universal socktainer for Intel and Apple silicon (openspec change "packaging").
+name: fork-release
+
+on:
+  push:
+    tags: ['v*-multiarch.*']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('0.0.0-dev.{0}', github.run_number) }}
+
+jobs:
+  build:
+    name: Test and build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - os: macos-26
+            arch: arm64
+          - os: macos-26-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1.7.0
+        with:
+          xcode-version: latest-stable
+
+      - name: Display Swift and Xcode versions
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Test
+        run: make test
+
+      - name: Build
+        run: make release BUILD_VERSION="${VERSION}"
+
+      - name: Check version
+        run: |
+          .build/release/socktainer --version | grep -F "socktainer: ${VERSION} "
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: socktainer-${{ matrix.arch }}
+          path: .build/release/socktainer
+          if-no-files-found: error
+
+  package:
+    name: Universal zip and installer
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: socktainer-*
+          path: dist
+
+      - name: Universal binary
+        run: |
+          mkdir -p out
+          lipo -create dist/socktainer-arm64/socktainer dist/socktainer-x86_64/socktainer -output out/socktainer
+          lipo out/socktainer -verify_arch arm64 x86_64
+          chmod +x out/socktainer
+          codesign --sign - --force out/socktainer
+          (cd out && zip -q "socktainer-${VERSION}-universal.zip" socktainer)
+
+      - name: Installer
+        run: |
+          make -C pkginstaller BUILD_VERSION="${VERSION}" SOCKTAINER_BINARY="$PWD/out/socktainer" pkginstaller
+          mv pkginstaller/out/socktainer-installer.pkg "out/socktainer-${VERSION}-universal-installer.pkg"
+
+      - name: Checksums
+        working-directory: out
+        run: |
+          shasum -a 256 -- *.zip *.pkg > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: socktainer-${{ env.VERSION }}-universal
+          path: |
+            out/*.zip
+            out/*.pkg
+            out/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: out
+        run: gh release create "${VERSION}" --draft --generate-notes -- *.zip *.pkg SHA256SUMS
