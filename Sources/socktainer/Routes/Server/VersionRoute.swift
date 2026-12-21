@@ -20,7 +20,7 @@ struct VersionRoute: RouteCollection {
                 MinAPIVersion: getDockerEngineApiMinVersion(),
                 GitCommit: getBuildGitCommit(),
                 Os: "macOS",
-                Arch: "arm64",
+                Arch: currentPlatform().architecture,
                 KernelVersion: getKernel(),
                 Experimental: true,
                 BuildTime: getBuildTime(),
