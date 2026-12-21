@@ -58,9 +58,10 @@ struct ContainerStartAlreadyRunningTests {
             "container expected to be in created state, got: shuttingDown",
         ])
     func otherStateFails(message: String) async throws {
+        // One id per case: a concurrent failed start of the same id would be a newer start.
+        let id = message.hasPrefix("container expected to be in booted") ? "other-state-booted" : "other-state-created"
         let error = ContainerizationError(.invalidState, message: message)
-        try await start(
-            StaticSnapshotClientMock(snapshot: snapshot("other-state"), startError: error), "other-state", expect: .internalServerError)
+        try await start(StaticSnapshotClientMock(snapshot: snapshot(id), startError: error), id, expect: .internalServerError)
     }
 
     @Test("a failed start is an error even if another start has the container running by then")
