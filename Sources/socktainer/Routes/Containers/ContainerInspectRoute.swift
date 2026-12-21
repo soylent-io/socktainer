@@ -138,7 +138,8 @@ extension ContainerInspectRoute {
                 ?? RestartPolicy(Name: "no", MaximumRetryCount: nil)
 
             let containerConfig: ContainerConfig = ContainerConfig(
-                Hostname: container.id,  // Use container ID as hostname since hostName property doesn't exist
+                // The container's name, or in another's network namespace that container's, as in moby.
+                Hostname: container.configuration.networkContainer ?? container.id,
                 Domainname: container.configuration.dns?.domain,
                 User: getUserString(from: container.configuration.initProcess.user),
                 AttachStdin: false,  // no mechanism to derive this value
@@ -210,9 +211,11 @@ extension ContainerInspectRoute {
             // does not carry it. Docker reports false for a container created without it.
             let autoRemove = await PreStartInjectionStore.shared.createOptions(containerId: container.id).autoRemove
             let hostConfig = HostConfig(
-                networkMode: container.hasNoNetwork ? NetworkClient.noNetworkName : nil,
+                // Only `container:<id>` and `none`: a stopped container's other mode isn't known.
+                networkMode: NetworkContainerMode.modeWithoutNetwork(of: container),
                 restartPolicy: restartPolicy,
                 portBindings: Self.hostConfigPortBindings(labels: container.configuration.labels, published: publishedPorts),
+                memory: await MemoryLimitStore.shared.limit(hexId: hexId, for: container).map { Int($0) },
                 autoRemove: autoRemove,
                 ulimits: Self.hostConfigUlimits(from: container.configuration.initProcess.rlimits)
             )

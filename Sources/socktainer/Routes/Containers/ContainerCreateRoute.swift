@@ -107,6 +107,11 @@ extension ContainerCreateRoute {
 
             req.logger.info("Creating container for image: \(body.Image)")
 
+            // `container:<name|id>`, checked first as moby does.
+            let networkJoin = try await NetworkContainerMode.join(body, client: client)
+            // moby ignores the endpoints of a container in another's network namespace.
+            let requestNetworking = networkJoin == nil ? body.NetworkingConfig : nil
+
             let requestedStopSignal = body.StopSignal.flatMap { $0.isEmpty ? nil : $0 }
             if let requestedStopSignal, !DockerSignal.isValid(requestedStopSignal) {
                 throw Abort(.badRequest, reason: "invalid signal: \(requestedStopSignal)")
@@ -243,9 +248,9 @@ extension ContainerCreateRoute {
             // client-facing URLs must stay intact (#416). host-mode containers are
             // excluded — they stay on "default" with loopback DNS so NPM imports fail fast.
             var finalEnv = mergedEnv
-            let envNetworkKeys = body.NetworkingConfig?.EndpointsConfig.map { Array($0.keys) } ?? []
+            let envNetworkKeys = requestNetworking?.EndpointsConfig.map { Array($0.keys) } ?? []
             let isHostMode = body.HostConfig?.NetworkMode == "host"
-            let requestedNetworks = Self.requestedNetworks(body.NetworkingConfig, networkMode: body.HostConfig?.NetworkMode)
+            let requestedNetworks = Self.requestedNetworks(requestNetworking, networkMode: body.HostConfig?.NetworkMode)
             // Compute once; both rewrite blocks share the same named-network context.
             let namedNet = ContainerCreateRoute.firstNamedNetwork(
                 endpointsConfigKeys: envNetworkKeys,
@@ -401,7 +406,7 @@ extension ContainerCreateRoute {
 
             // Requested addresses, checked against each network's subnet before anything is created.
             var requestedByNetwork: [String: RequestedAddresses] = [:]
-            for (networkName, settings) in Self.requestEndpoints(body.NetworkingConfig) ?? [:] {
+            for (networkName, settings) in Self.requestEndpoints(requestNetworking) ?? [:] {
                 let requested = try RequestedAddresses(settings.IPAMConfig)
                 guard !requested.isEmpty else { continue }
                 try requested.validate(networkName: networkName)
@@ -418,16 +423,22 @@ extension ContainerCreateRoute {
             }
 
             // Handle networking configuration from request
-            if isHostMode, requestedNetworks.map(\.name) == ["default"] {
-                req.logger.warning("network_mode 'host' is not supported by Apple Container — remapping to 'default'")
-            }
-            containerConfiguration.networks = requestedNetworks.map { network in
-                AttachmentConfiguration(
-                    network: network.name, options: attachmentOptions(network.name, network.aliases, requestedByNetwork[network.name] ?? .none))
-            }
-            if requestedNetworks.isEmpty, let message = Self.ignoredHostnameWarning(requested: body.Hostname, id: id) {
-                createWarnings.append(message)
-                req.logger.warning("\(message)")
+            if let networkJoin {
+                // The VM's network is the pod's; container needs none of its own.
+                containerConfiguration.networks = []
+                containerConfiguration.networkContainer = NetworkContainerMode.pod(joining: networkJoin)
+            } else {
+                if isHostMode, requestedNetworks.map(\.name) == ["default"] {
+                    req.logger.warning("network_mode 'host' is not supported by Apple Container — remapping to 'default'")
+                }
+                containerConfiguration.networks = requestedNetworks.map { network in
+                    AttachmentConfiguration(
+                        network: network.name, options: attachmentOptions(network.name, network.aliases, requestedByNetwork[network.name] ?? .none))
+                }
+                if requestedNetworks.isEmpty, let message = Self.ignoredHostnameWarning(requested: body.Hostname, id: id) {
+                    createWarnings.append(message)
+                    req.logger.warning("\(message)")
+                }
             }
             if dropsSharedNames,
                 containerConfiguration.networks.contains(where: { !NetworkAliasDNS.isReservedNetwork($0.network) })
@@ -437,7 +448,7 @@ extension ContainerCreateRoute {
                 )
             }
 
-            containerConfiguration.publishedPorts = publishedPorts
+            containerConfiguration.publishedPorts = containerConfiguration.networks.isEmpty ? [] : publishedPorts
 
             // Handle DNS configuration from request
             let nameservers = body.HostConfig?.Dns ?? []
@@ -446,18 +457,22 @@ extension ContainerCreateRoute {
             let domain = (body.Domainname?.isEmpty == false) ? body.Domainname : nil
 
             // Always set DNS configuration to ensure /etc/resolv.conf is created
-            // Even if empty, this ensures the file exists in the container
-            containerConfiguration.dns = ContainerConfiguration.DNSConfiguration(
-                nameservers: nameservers,
-                domain: domain,
-                searchDomains: searchDomains,
-                options: dnsOptions
-            )
+            // Even if empty, this ensures the file exists in the container.
+            // A container in another's network namespace shares its resolv.conf, as in moby;
+            // container fills in the pod's nameservers when there are none.
+            containerConfiguration.dns =
+                networkJoin?.configuration.dns
+                ?? ContainerConfiguration.DNSConfiguration(
+                    nameservers: nameservers,
+                    domain: domain,
+                    searchDomains: searchDomains,
+                    options: dnsOptions
+                )
             // Collect Compose service aliases from EndpointsConfig.
             // These are stored in a label so the start route can register them
             // in the DNS server once the container has an IP.
             let dnsNames =
-                (body.NetworkingConfig?.EndpointsConfig?.values)
+                (requestNetworking?.EndpointsConfig?.values)
                 .map { settings in settings.compactMap(\.Aliases).flatMap { $0 }.filter { !$0.isEmpty } }
                 ?? []
 
@@ -518,6 +533,8 @@ extension ContainerCreateRoute {
             if !dnsNames.isEmpty {
                 containerLabels["socktainer.dns.names"] = dnsNames.joined(separator: ",")
             }
+            // Assigned even when nil so a request label of the same key cannot stand in for it.
+            containerLabels[NetworkContainerMode.label] = networkJoin.map { DockerContainerID.hexId(for: $0) }
             // The same aliases keyed by network, so start registers each only where it was given (#579).
             if let networkNames = NetworkScopedDNSNames.labelValue(endpointsConfig: body.NetworkingConfig?.EndpointsConfig) {
                 containerLabels[NetworkScopedDNSNames.label] = networkNames
@@ -538,7 +555,9 @@ extension ContainerCreateRoute {
                 endpointsConfigKeys: endpointsKeys,
                 networkMode: requestedNetworks.isEmpty ? nil : body.HostConfig?.NetworkMode
             )
-            if isHostMode {
+            if networkJoin != nil {
+                // The joined container's resolv.conf, set above.
+            } else if isHostMode {
                 // host-mode containers get loopback (127.0.0.1) as their only nameserver.
                 // Any external DNS lookup (e.g. Deno resolving registry.npmjs.org for an
                 // `npm:` import) hits nothing on loopback and gets ECONNREFUSED in < 1 ms,
@@ -774,6 +793,12 @@ extension ContainerCreateRoute {
 
                 // Never trust a client-supplied value: it names a directory socktainer deletes.
                 containerConfiguration.labels[ExtraHostsFile.label] = nil
+                // moby shares the joined container's /etc/hosts; the label stays with that one.
+                if let hosts = networkJoin.flatMap({ ExtraHostsFile.mount(of: $0.configuration) }),
+                    !resolvedMounts.contains(where: { $0.destination == ExtraHostsFile.guestPath })
+                {
+                    resolvedMounts.append(hosts)
+                }
 
                 containerConfiguration.mounts = resolvedMounts
                 // A container without the marker still works, so a failure here only warns.
@@ -870,6 +895,10 @@ extension ContainerCreateRoute {
                         throw Abort(
                             .conflict,
                             reason: ContainerCreateRoute.nameConflictReason(name: containerConfiguration.id, existingId: existingId))
+                    }
+                    // container refuses a pod it can't join, e.g. one without rosetta for an amd64 image.
+                    if networkJoin != nil, let error = error as? ContainerizationError, error.code == .invalidArgument {
+                        throw Abort(.badRequest, reason: error.message)
                     }
                     throw Abort(.internalServerError, reason: "Failed to create container: \(error)")
                 }
@@ -1036,7 +1065,9 @@ extension ContainerCreateRoute {
     static func firstNamedNetwork(endpointsConfigKeys: [String], networkMode: String?) -> String? {
         let reservedModes: Set<String> = ["default", "bridge", "host", "none"]
         if let net = endpointsConfigKeys.first(where: { !$0.isEmpty && !reservedModes.contains($0) }) { return net }
-        if let mode = networkMode, !mode.isEmpty, !reservedModes.contains(mode) { return mode }
+        if let mode = networkMode, !mode.isEmpty, !reservedModes.contains(mode), (try? NetworkContainerMode.target(of: mode)) == nil {
+            return mode
+        }
         return nil
     }
 

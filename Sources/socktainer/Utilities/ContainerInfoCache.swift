@@ -32,15 +32,19 @@ actor ContainerInfoCache {
     }
 
     func remove(id: String) {
+        // Either key may already be a new container's under the same name: leave those.
         if let info = store[id] {
-            store.removeValue(forKey: info.hexId)
-            store.removeValue(forKey: info.nativeId)
+            for key in [info.hexId, info.nativeId] where store[key]?.hexId == info.hexId {
+                store.removeValue(forKey: key)
+            }
         }
         // Clear any lingering --rm mark so a stale observer that reaches consumeAutoRemove
         // after this container was already deleted can't fire a second destroy event.
         if let sibling = autoRemoveSibling[id] {
             autoRemoveSibling.removeValue(forKey: id)
-            autoRemoveSibling.removeValue(forKey: sibling)
+            if autoRemoveSibling[sibling] == id {
+                autoRemoveSibling.removeValue(forKey: sibling)
+            }
         }
     }
 
