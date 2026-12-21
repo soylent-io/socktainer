@@ -87,8 +87,10 @@ enum ContainerRestartRecovery {
 
         for listed in startOrder(containers) {
             let hexId = DockerContainerID.hexId(for: listed)
+            await RenameExclusion.shared.hold(hexId)
+            defer { RenameExclusion.shared.release(hexId) }
             // Read before the state it decides on: a start since then supersedes recovery's.
-            let seenGeneration = await ContainerRestartState.shared.currentGeneration(id: listed.id)
+            var seenGeneration = await ContainerRestartState.shared.currentGeneration(id: listed.id)
             do {
                 if ClientContainerService.isDNSSidecar(listed) {
                     report.skipped.append(Skipped(id: hexId, reason: .sidecar))
@@ -101,6 +103,8 @@ enum ContainerRestartRecovery {
                     report.skipped.append(Skipped(id: hexId, reason: .replacedOrRemoved))
                     continue
                 }
+                // Renamed since the list.
+                if container.id != listed.id { seenGeneration = await ContainerRestartState.shared.currentGeneration(id: container.id) }
                 let record = await store.lifecycle(id: hexId)
                 // Without policies, only the containers started through this instance are
                 // looked after, and none is restarted (`Application.enforcesRestartPolicies`).

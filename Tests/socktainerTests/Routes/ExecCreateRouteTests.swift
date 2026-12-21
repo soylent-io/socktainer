@@ -239,6 +239,35 @@ struct ExecCreateRouteInstanceConfirmationTests {
             #expect(await broadcaster?.emittedRecently(id: hexId, action: Self.createAction, within: 60) == true)
         }
     }
+
+    @Test("an exec start follows a rename, and not the name to a new container", arguments: [true, false])
+    func startFollowsRename(removed: Bool) async throws {
+        let nativeId = "exec-rename-\(UUID().uuidString.lowercased())"
+        let hexId = DockerContainerID.hexId(for: try Self.snapshot(nativeId, createdAt: "100", status: .running))
+        var renamed = try Self.snapshot("\(nativeId)-2", createdAt: "100", status: .stopped)
+        renamed.configuration.labels[DockerContainerID.idSeedLabel] = nativeId
+        try #require(DockerContainerID.hexId(for: renamed) == hexId)
+        let newcomer = try Self.snapshot(nativeId, createdAt: "200", status: .running)
+        let execId = await ExecManager.shared.create(
+            config: ExecManager.ExecConfig(
+                containerId: nativeId, cmd: ["true"], attachStdin: false, attachStdout: true, attachStderr: true, tty: false,
+                detach: false, env: [], user: nil, workingDir: nil, containerHexId: hexId))
+        defer { Task { await ExecManager.shared.remove(id: execId) } }
+        let client = RunningContainerMock { [renamed] in
+            $0 == nativeId ? newcomer : $0 == hexId && !removed ? renamed : nil
+        }
+
+        try await withRunningContainerApp(client: client) { app in
+            try await app.testing().test(
+                .POST, "/v1.51/exec/\(execId)/start", headers: ["Content-Type": "application/json"],
+                body: ByteBuffer(string: #"{"Detach":true,"Tty":false}"#)
+            ) { res async in
+                // The renamed one is found, but stopped.
+                #expect(res.status == (removed ? .notFound : .conflict))
+                #expect(res.body.string.contains(removed ? "No such container: \(hexId)" : "is not running"))
+            }
+        }
+    }
 }
 
 // MARK: - Helpers

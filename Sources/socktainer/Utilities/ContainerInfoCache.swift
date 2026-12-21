@@ -31,6 +31,19 @@ actor ContainerInfoCache {
         store[id]
     }
 
+    /// Re-keys a renamed container's entry and `--rm` mark from its old native id to the new one.
+    func move(nativeId oldId: String, to newId: String) {
+        if let sibling = autoRemoveSibling.removeValue(forKey: oldId) {
+            autoRemoveSibling[newId] = sibling
+            if autoRemoveSibling[sibling] == oldId { autoRemoveSibling[sibling] = newId }
+        }
+        guard let info = store[oldId], info.nativeId == oldId else { return }
+        store.removeValue(forKey: oldId)
+        let moved = Info(hexId: info.hexId, nativeId: newId, image: info.image, labels: info.labels, ip: info.ip)
+        store[newId] = moved
+        if store[info.hexId]?.nativeId == oldId { store[info.hexId] = moved }
+    }
+
     func remove(id: String) {
         // Either key may already be a new container's under the same name: leave those.
         if let info = store[id] {
@@ -73,4 +86,8 @@ actor ContainerInfoCache {
         guard let sibling = autoRemoveSibling[id], consumeAutoRemove(id: id) else { return nil }
         return id == nativeId ? sibling : id
     }
+}
+
+extension ContainerInfoCache: NativeIdKeyed {
+    func renameNativeId(from oldId: String, to newId: String) { move(nativeId: oldId, to: newId) }
 }

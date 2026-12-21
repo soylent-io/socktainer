@@ -155,3 +155,13 @@ actor DieEventOwnership {
         runs.removeValue(forKey: key)
     }
 }
+
+extension DieEventOwnership: NativeIdKeyed {
+    func renameNativeId(from oldId: String, to newId: String) {
+        func moved(_ key: RunKey) -> RunKey { key.id == oldId ? RunKey(id: newId, epoch: key.epoch) : key }
+        currentEpochs[newId] = currentEpochs.removeValue(forKey: oldId)
+        previousEpochs[newId] = previousEpochs.removeValue(forKey: oldId)
+        runs = Dictionary(uniqueKeysWithValues: runs.map { (moved($0.key), $0.value) })
+        pendingForget = Set(pendingForget.map(moved))
+    }
+}

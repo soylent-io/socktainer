@@ -43,6 +43,11 @@ extension ContainerRenameRoute {
                     reason:
                         "Cannot rename container \(containerId): socktainer can only rename containers that have never been started"
                 )
+            } catch ClientContainerError.renameRequiresStopped(let containerId) {
+                throw Abort(
+                    .conflict,
+                    reason: "Cannot rename container \(containerId): socktainer can only rename stopped containers"
+                )
             } catch {
                 req.logger.error("Failed to rename container \(id): \(error)")
                 throw Abort(.internalServerError, reason: "Failed to rename container: \(error)")

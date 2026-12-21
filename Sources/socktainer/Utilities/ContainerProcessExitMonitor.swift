@@ -28,6 +28,9 @@ enum ContainerProcessExitMonitor {
         outputFlushGraceNs: UInt64 = ContainerProcessExitMonitor.outputFlushGraceNs,
         exitCodeRetryDelayNs: UInt64 = 100_000_000
     ) async -> Int32 {
+        // Until it ends, a rename waits: it holds the native id.
+        await ContainerRestartState.shared.beginWatchingExit(id: nativeId)
+        defer { Task { await ContainerRestartState.shared.endWatchingExit(id: nativeId) } }
         let code = await ContainerExitCodeStore.resolveExitCode(retryDelayNs: exitCodeRetryDelayNs, wait: wait)
         await ProcessRegistry.shared.remove(id: nativeId)
 

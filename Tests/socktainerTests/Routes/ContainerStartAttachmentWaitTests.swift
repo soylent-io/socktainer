@@ -36,7 +36,7 @@ struct ContainerStartAttachmentWaitTests {
         let exited = try await setUp([.success(starting), .success(try Self.snapshot(.stopped))])
         #expect(exited.lookups == 2)
         let removed = try await setUp([.success(starting), .success(nil)])
-        #expect(removed.lookups == 2)
+        #expect(removed.lookups == 3, "by name, then by Docker id: it may have been renamed")
         #expect(removed.snapshot?.id == "c")
     }
 

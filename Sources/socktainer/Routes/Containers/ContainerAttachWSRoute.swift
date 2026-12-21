@@ -40,7 +40,7 @@ extension ContainerAttachWSRoute {
                 Task {
                     if container.status == .stopped {
                         await handleStopped(
-                            ws: ws, req: req, hexId: id, container: container, query: query)
+                            ws: ws, req: req, client: client, hexId: id, container: container, query: query)
                     } else {
                         await handleRunning(ws: ws, req: req, container: container, query: query)
                     }
@@ -54,6 +54,7 @@ extension ContainerAttachWSRoute {
     private static func handleStopped(
         ws: WebSocket,
         req: Request,
+        client: ClientContainerProtocol,
         hexId: String,
         container: ContainerSnapshot,
         query: ContainerAttachWSQuery
@@ -86,8 +87,7 @@ extension ContainerAttachWSRoute {
 
         // Docker holds the attach open until the container is started; `POST /start` boots it
         // with these pipes (PendingAttachStart).
-        guard let token = await PendingAttachStart.shared.park(containerId: container.id, pipes: pipes) else {
-            pipes.closeAll()
+        guard let token = try? await ContainerAttachRoute.parkForStart(container: container, client: client, pipes: pipes) else {
             try? await ws.close(code: .policyViolation)
             return
         }
