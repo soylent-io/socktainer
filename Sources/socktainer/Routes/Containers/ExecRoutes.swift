@@ -390,10 +390,12 @@ struct ExecRoute: RouteCollection {
         }
     }
 
-    /// Docker's 409 for creating an exec on a container that is not running.
+    /// Docker's 409 for an exec on a container that is not running.
     private static func requireRunning(_ container: ContainerSnapshot, client: ClientContainerProtocol) throws {
         do {
             try client.enforceContainerRunning(container: container)
+        } catch ClientContainerError.paused {
+            throw Abort(.conflict, reason: ExecRoute.pausedReason(container))
         } catch {
             throw Abort(.conflict, reason: "Container is not running")
         }
@@ -438,7 +440,7 @@ struct ExecRoute: RouteCollection {
                 throw Abort(.notFound, reason: "No such container: \(expectedHexId)")
             }
 
-            try client.enforceContainerRunning(container: container)
+            try ExecRoute.requireRunning(container, client: client)
 
             // Apply the request's Env/User/WorkingDir before marking the exec
             // started: applying them can throw, and doing so after markStarted
@@ -1042,5 +1044,12 @@ struct ExecRoute: RouteCollection {
         }
 
         return Response(status: .ok)
+    }
+}
+
+extension ExecRoute {
+    /// moby's message for an exec into a paused container.
+    static func pausedReason(_ container: ContainerSnapshot) -> String {
+        "Container \(DockerContainerID.hexId(for: container)) is paused, unpause the container before exec"
     }
 }

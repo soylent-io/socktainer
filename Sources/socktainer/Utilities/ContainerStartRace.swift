@@ -96,7 +96,7 @@ struct ContainerStartSteps: Sendable {
     func runsAfterFailure(id: String) async -> Bool {
         for _ in 0..<20 {
             let status = (try? await lookupForStart(id: id))?.status
-            if status != .stopping { return status == .running }
+            if status != .stopping { return status?.isActive == true }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         return false

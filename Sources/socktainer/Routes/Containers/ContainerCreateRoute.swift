@@ -385,8 +385,9 @@ extension ContainerCreateRoute {
             // Alias warnings, returned with the create response.
             var createWarnings: [String] = []
 
-            let attachmentOptions: (String, [String]) -> AttachmentOptions = { networkName, aliases in
+            let attachmentOptions: (String, [String], RequestedAddresses) -> AttachmentOptions = { networkName, aliases, requested in
                 ContainerCreateRoute.attachmentOptions(
+                    requested: requested,
                     dnsMode: dnsMode, dnsDomain: dnsDomain, id: id, hostname: hostname,
                     requestedHostname: body.Hostname.flatMap { $0.isEmpty ? nil : $0 },
                     network: networkName, aliases: aliases,
@@ -398,12 +399,31 @@ extension ContainerCreateRoute {
                 )
             }
 
+            // Requested addresses, checked against each network's subnet before anything is created.
+            var requestedByNetwork: [String: RequestedAddresses] = [:]
+            for (networkName, settings) in Self.requestEndpoints(body.NetworkingConfig) ?? [:] {
+                let requested = try RequestedAddresses(settings.IPAMConfig)
+                guard !requested.isEmpty else { continue }
+                try requested.validate(networkName: networkName)
+                // Best effort: a network that is missing or cannot be read is reported at start.
+                let network: NetworkResource?
+                do {
+                    network = try await NetworkClient().get(id: networkName)
+                } catch {
+                    req.logger.debug("Requested address on \(networkName) not checked at create: \(error)")
+                    network = nil
+                }
+                if let network { try requested.validate(in: network) }
+                requestedByNetwork[networkName] = requested
+            }
+
             // Handle networking configuration from request
             if isHostMode, requestedNetworks.map(\.name) == ["default"] {
                 req.logger.warning("network_mode 'host' is not supported by Apple Container — remapping to 'default'")
             }
             containerConfiguration.networks = requestedNetworks.map { network in
-                AttachmentConfiguration(network: network.name, options: attachmentOptions(network.name, network.aliases))
+                AttachmentConfiguration(
+                    network: network.name, options: attachmentOptions(network.name, network.aliases, requestedByNetwork[network.name] ?? .none))
             }
             if requestedNetworks.isEmpty, let message = Self.ignoredHostnameWarning(requested: body.Hostname, id: id) {
                 createWarnings.append(message)
@@ -893,8 +913,7 @@ extension ContainerCreateRoute {
     /// The networks a create request attaches the container to; empty for `--network none`.
     /// Endpoints win over the mode, as in moby.
     static func requestedNetworks(_ config: ContainerNetworkSettings?, networkMode: String?) -> [(name: String, aliases: [String])] {
-        // Networks is the older field, kept for backward compatibility.
-        if let endpoints = [config?.EndpointsConfig, config?.Networks].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+        if let endpoints = requestEndpoints(config) {
             return endpoints.filter { $0.key != NetworkClient.noNetworkName }.map { (name: $0.key, aliases: $0.value.Aliases ?? []) }
         }
         switch networkMode {
@@ -938,11 +957,17 @@ extension ContainerCreateRoute {
         return labels["com.docker.compose.container-number"] != "1"
     }
 
+    /// The request's endpoints: EndpointsConfig, else the older Networks field; nil when both are empty.
+    static func requestEndpoints(_ config: ContainerNetworkSettings?) -> [String: ContainerEndpointSettings]? {
+        [config?.EndpointsConfig, config?.Networks].compactMap { $0 }.first { !$0.isEmpty }
+    }
+
     /// Per-attachment options for one network: in `apple-dns` mode a non-reserved network
     /// gets the FQDN of the requested hostname — the container name when none was
     /// requested — plus the qualified aliases (none for a non-primary Compose replica,
     /// see `dropsSharedComposeNames`); else the plain hostname and no aliases.
     static func attachmentOptions(
+        requested: RequestedAddresses = .none,
         dnsMode: DNSMode,
         dnsDomain: String?,
         id: String,
@@ -953,23 +978,23 @@ extension ContainerCreateRoute {
         labels: [String: String] = [:],
         warn: (String) -> Void = { _ in }
     ) -> AttachmentOptions {
-        guard dnsMode == .appleDNS, let dnsDomain,
-            !NetworkAliasDNS.isReservedNetwork(network)
-        else {
-            return AttachmentOptions(hostname: hostname)
+        var attachmentHostname = hostname
+        var qualified: [String] = []
+        if dnsMode == .appleDNS, let dnsDomain, !NetworkAliasDNS.isReservedNetwork(network) {
+            if dropsSharedComposeNames(labels: labels) {
+                attachmentHostname = NetworkAliasDNS.qualify(id, network: network, dnsDomain: dnsDomain)
+            } else {
+                let base = ContainerNameUtility.sanitize(requestedHostname ?? id)
+                attachmentHostname = NetworkAliasDNS.qualify(base, network: network, dnsDomain: dnsDomain)
+                // Container id/name stays reachable as an alias.
+                qualified = NetworkAliasDNS.qualifiedAliases(
+                    [id] + aliases, network: network, dnsDomain: dnsDomain, hostname: attachmentHostname,
+                    warn: warn
+                )
+            }
         }
-        guard !dropsSharedComposeNames(labels: labels) else {
-            return AttachmentOptions(
-                hostname: NetworkAliasDNS.qualify(id, network: network, dnsDomain: dnsDomain))
-        }
-        let base = ContainerNameUtility.sanitize(requestedHostname ?? id)
-        let attachmentHostname = NetworkAliasDNS.qualify(base, network: network, dnsDomain: dnsDomain)
-        // Container id/name stays reachable as an alias.
-        let qualified = NetworkAliasDNS.qualifiedAliases(
-            [id] + aliases, network: network, dnsDomain: dnsDomain, hostname: attachmentHostname,
-            warn: warn
-        )
-        return AttachmentOptions(hostname: attachmentHostname, aliases: qualified)
+        return AttachmentOptions(
+            hostname: attachmentHostname, aliases: qualified, ipv4Address: requested.ipv4, ipv6Address: requested.ipv6)
     }
 
     /// Named (non-reserved) networks for the injected search list, sorted so the

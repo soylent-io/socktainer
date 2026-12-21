@@ -91,6 +91,26 @@ struct ContainerListHealthStatusTests {
         }
     }
 
+    @Test("A paused container reads Up … (Paused), without its health")
+    func pausedStatus() async throws {
+        let running = makeSnapshot(id: "c-paused")
+        let snapshot = ContainerSnapshot(
+            configuration: running.configuration, status: .paused, networks: [], startedDate: running.startedDate)
+        let mgr = HealthCheckManager(probe: { _, _, _ in 0 }, intervalFloorNs: 1_000_000)
+        let cfg = HealthcheckConfig(Test: ["CMD", "true"], Interval: 1_000_000_000, Timeout: 1_000_000_000, Retries: 3, StartPeriod: nil)
+        await mgr.start(containerId: "c-paused", config: cfg)
+        defer { Task { await mgr.stop(containerId: "c-paused") } }
+
+        try await withRoute(containers: [snapshot], healthManager: mgr) { app in
+            try await app.testing().test(.GET, "/v1.51/containers/json") { res async in
+                let summaries = (try? JSONDecoder().decode([RESTContainerSummary].self, from: res.body)) ?? []
+                #expect(summaries.first?.Status.hasPrefix("Up ") == true)
+                #expect(summaries.first?.Status.hasSuffix(" (Paused)") == true)
+                #expect(summaries.first?.State == "paused")
+            }
+        }
+    }
+
     @Test("Status includes (health: starting) immediately after healthcheck is registered")
     func statusWithHealthcheckStarting() async throws {
         let snapshot = makeSnapshot(id: "c2")

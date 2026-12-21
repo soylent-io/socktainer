@@ -1,0 +1,2 @@
+- [x] 2.1 containerization `LinuxContainer.pause()`/`resume()`; container `RuntimeStatus.paused`, routes, client (apple container session)
+- [x] 2.3 socktainer pin; `POST /containers/{id}/pause`, `/unpause`; inspect `Paused`, `Status: paused`; events

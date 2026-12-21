@@ -20,7 +20,6 @@ struct RefusalStatusCodeTests {
             regexRouter.installMiddleware(on: app)
             let client = StaticSnapshotClientMock(snapshot: snapshot)
             try app.register(collection: ContainerPauseRoute(client: client))
-            try app.register(collection: ContainerUnpauseRoute(client: client))
             try app.register(collection: ContainerChangesRoute(client: client))
             try app.register(collection: ContainerKillRoute(client: client))
             try await test(app)
@@ -39,7 +38,7 @@ struct RefusalStatusCodeTests {
         }
     }
 
-    @Test(arguments: [(HTTPMethod.POST, "pause"), (.POST, "unpause"), (.GET, "changes")])
+    @Test(arguments: [(HTTPMethod.GET, "changes")])
     func unsupportedOperationOnKnownContainerSaysSo(method: HTTPMethod, operation: String) async throws {
         let snapshot = try makeContainerSnapshot(nativeId: "web", networks: [], labels: [:], status: .running)
         try await withRoutes(snapshot: snapshot) { app in

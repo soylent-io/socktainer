@@ -66,7 +66,7 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil, dnsPortCLI: In
     let networkClient = ClientNetworkService()
     let volumeClient = ClientVolumeService()
     let registryClient = ClientRegistryService()
-    let archiveClient = ClientArchiveService(appSupportPath: appleContainerAppSupportUrl)
+    let archiveClient = ClientArchiveService(appSupportPath: appleContainerAppSupportUrl, flushBreaker: .shared)
     let builderClient = ClientBuilderService(containerSystemConfig: systemConfig)
 
     // Create and install regex routing middleware with logging
@@ -107,7 +107,6 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil, dnsPortCLI: In
     try app.register(collection: ContainerStatsRoute(client: containerClient))
     try app.register(collection: ContainerStopRoute(client: containerClient))
     try app.register(collection: ContainerTopRoute(client: containerClient))
-    try app.register(collection: ContainerUnpauseRoute(client: containerClient))
     try app.register(collection: ContainerUpdateRoute(client: containerClient))
     try app.register(collection: ContainerWaitRoute(client: containerClient))
 
@@ -361,7 +360,7 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil, dnsPortCLI: In
     // restarted (not re-created) via docker start cannot be resolved by peers.
     let resumeClient = ContainerClient()
     if let runningContainers = try? await resumeClient.list() {
-        for container in runningContainers where container.status == .running {
+        for container in runningContainers where container.status.isActive {
             // Skip DNS-sidecar containers — they are internal infrastructure.
             guard !ClientContainerService.isDNSSidecar(container)
             else { continue }

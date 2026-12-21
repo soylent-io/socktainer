@@ -80,7 +80,7 @@ actor NetworkDNSManager {
             guard let snapshot = try? await client.get(id: containerId) else {
                 return  // container already gone
             }
-            if snapshot.status == .running {
+            if snapshot.status.isActive {
                 try? await client.stop(id: containerId)
             }
             // Retry deletion: Apple Container may need a moment to fully release
@@ -118,7 +118,7 @@ actor NetworkDNSManager {
                 continue
             }
             log.info("[dns-manager] removing stale DNS container: \(container.id)")
-            if container.status == .running { try? await client.stop(id: container.id) }
+            if container.status.isActive { try? await client.stop(id: container.id) }
             try? await client.delete(id: container.id)
         }
     }
@@ -194,7 +194,7 @@ actor NetworkDNSManager {
 
         // Remove any stale container first
         if let existing = try? await containerClient.get(id: containerId) {
-            if existing.status == .running { try? await containerClient.stop(id: containerId) }
+            if existing.status.isActive { try? await containerClient.stop(id: containerId) }
             try? await containerClient.delete(id: containerId)
         }
 

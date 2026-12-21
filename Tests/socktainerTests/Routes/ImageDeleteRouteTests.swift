@@ -1,5 +1,6 @@
 import ContainerAPIClient
 import ContainerPersistence
+import ContainerResource
 import Foundation
 import Testing
 
@@ -86,6 +87,17 @@ struct ImageDeleteRouteTests {
             "raw tag delete must not remove the normalized entry — this demonstrates the pre-fix bug"
         )
         #expect(store.deleteCalls == ["test:latest"])
+    }
+
+    @Test("a paused or stopping container keeps its image, a stopped one does not")
+    func containersKeepingAnImage() throws {
+        let containers = try [RuntimeStatus.running, .paused, .stopping, .stopped].map {
+            try makeContainerSnapshot(nativeId: "\($0)", networks: [], labels: [:], status: $0)
+        }
+        let image = containers[0].configuration.image
+        let using = ClientImageService.runningContainers(using: image.reference, digest: image.digest, in: containers)
+        #expect(using == containers.prefix(3).map { DockerContainerID.hexId(for: $0) })
+        #expect(ClientImageService.runningContainers(using: "other", digest: "sha256:other", in: containers).isEmpty)
     }
 
     // MARK: - Fix: delete is called with the normalized reference

@@ -17,12 +17,31 @@ extension ContainerConfiguration {
             uniquingKeysWith: { first, _ in first }
         )
     }
+
+    /// The addresses requested per network attachment, as Docker's `IPAMConfig`.
+    func endpointIPAMByNetwork() -> [String: ContainerIPAMConfig] {
+        Dictionary(
+            networks.compactMap { attachment in
+                ContainerIPAMConfig(requested: attachment.options).map { (attachment.network, $0) }
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+    }
+}
+
+extension ContainerIPAMConfig {
+    /// nil when the attachment requested no address.
+    init?(requested options: AttachmentOptions) {
+        guard options.ipv4Address != nil || options.ipv6Address != nil else { return nil }
+        self.init(
+            IPv4Address: options.ipv4Address?.description, IPv6Address: options.ipv6Address?.description, LinkLocalIPs: nil)
+    }
 }
 
 extension ContainerEndpointSettings {
-    static func live(_ attachment: Attachment, aliases: [String]? = nil) -> ContainerEndpointSettings {
+    static func live(_ attachment: Attachment, aliases: [String]? = nil, ipam: ContainerIPAMConfig? = nil) -> ContainerEndpointSettings {
         ContainerEndpointSettings(
-            IPAMConfig: nil,
+            IPAMConfig: ipam,
             Links: nil,
             Aliases: nonEmpty(aliases),
             NetworkID: attachment.network,
@@ -38,9 +57,9 @@ extension ContainerEndpointSettings {
         )
     }
 
-    static func configured(networkID: String, aliases: [String]? = nil) -> ContainerEndpointSettings {
+    static func configured(networkID: String, aliases: [String]? = nil, ipam: ContainerIPAMConfig? = nil) -> ContainerEndpointSettings {
         ContainerEndpointSettings(
-            IPAMConfig: nil,
+            IPAMConfig: ipam,
             Links: nil,
             Aliases: nonEmpty(aliases),
             NetworkID: networkID,

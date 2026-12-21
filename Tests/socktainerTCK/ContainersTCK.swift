@@ -93,9 +93,9 @@ struct ContainersTCK {
     @Test func pauseAndUnpause() async throws {
         try await TCK.withContainer { id in
             try await TCK.check(
-                "CTR-021", .POST, "/containers/{id}/pause", id, expect: 204, knownIssue: "pause is not supported by Apple container")
+                "CTR-021", .POST, "/containers/{id}/pause", id, expect: 204)
             try await TCK.check(
-                "CTR-022", .POST, "/containers/{id}/unpause", id, expect: 204, knownIssue: "unpause is not supported by Apple container")
+                "CTR-022", .POST, "/containers/{id}/unpause", id, expect: 204)
         }
     }
 

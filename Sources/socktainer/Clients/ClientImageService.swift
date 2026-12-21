@@ -1,5 +1,6 @@
 import ContainerAPIClient
 import ContainerPersistence
+import ContainerResource
 import Containerization
 import ContainerizationError
 import ContainerizationOCI
@@ -283,8 +284,15 @@ struct ClientImageService: ClientImageProtocol {
     /// The Docker ids of the running containers created from the image `reference` names, or
     /// from the image with `digest` under another name.
     static let liveRunningContainersUsing: @Sendable (String, String) async throws -> [String] = { reference, digest in
-        try await ContainerClient().list()
-            .filter { $0.status == .running && ($0.configuration.image.reference == reference || $0.configuration.image.digest == digest) }
+        runningContainers(using: reference, digest: digest, in: try await ContainerClient().list())
+    }
+
+    /// A paused or stopping container counts as running, as in moby.
+    static func runningContainers(using reference: String, digest: String, in containers: [ContainerSnapshot]) -> [String] {
+        containers
+            .filter {
+                $0.status.isActiveOrStopping && ($0.configuration.image.reference == reference || $0.configuration.image.digest == digest)
+            }
             .map { DockerContainerID.hexId(for: $0) }
     }
 
