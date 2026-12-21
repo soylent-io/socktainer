@@ -122,7 +122,7 @@ extension ImageInspectRoute {
                 throw Abort(.badRequest, reason: "Missing image name parameter")
             }
             let query = try req.query.decode(RESTImageInspectQuery.self)
-            let requestedPlatform = try socktainer.requestedPlatform(query.platform)
+            let requestedPlatform = try mobyJSONPlatform(query: query.platform)
             let includeManifests = (query.manifests ?? false) && requestedPlatform == nil
             guard let appleContainerAppSupportUrl = req.application.storage[AppleContainerAppSupportUrlKey.self] else {
                 throw Abort(.internalServerError, reason: "Apple Container application support URL is not configured")

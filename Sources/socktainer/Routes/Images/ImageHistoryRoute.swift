@@ -126,7 +126,7 @@ extension ImageHistoryRoute {
             }
 
             let query = try req.query.decode(RESTImageHistoryQuery.self)
-            let preferredPlatform = try requestedPlatform(query.platform)
+            let preferredPlatform = try mobyJSONPlatform(query: query.platform)
 
             let resolved: ImageIDResolver.Resolved
             do {

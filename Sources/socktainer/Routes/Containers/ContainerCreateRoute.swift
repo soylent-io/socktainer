@@ -102,6 +102,8 @@ extension ContainerCreateRoute {
                 // Malformed JSON is bad client input, not a server fault — 400, not 500.
                 throw Abort(.badRequest, reason: "Invalid JSON request body")
             }
+            // moby parses the platform right after the body, before any other check.
+            var requestedPlatform = try mobyPlatform(query: query.platform) ?? Platform(arch: Arch.hostArchitecture().rawValue, os: "linux")
 
             req.logger.info("Creating container for image: \(body.Image)")
 
@@ -174,8 +176,6 @@ extension ContainerCreateRoute {
             guard ManagedContainer.nameValid(id) else {
                 throw Abort(.badRequest, reason: "invalid container name: \(id)")
             }
-
-            var requestedPlatform = try requestedPlatformOrHost(query.platform)
 
             let localImage: ClientImage
             do {
