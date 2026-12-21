@@ -51,6 +51,13 @@ extension ContainerKillRoute {
                 return Response(status: .badRequest, body: .init(string: "ambiguous container reference \(reference): matches \(matchList)"))
             } catch ClientContainerError.notRunning {
                 return Response(status: .conflict, body: .init(string: "container \(containerId) is not running"))
+            } catch ClientContainerError.paused {
+                return Response(
+                    status: .conflict,
+                    body: .init(
+                        string:
+                            "Container \(snapshot.map { DockerContainerID.hexId(for: $0) } ?? containerId) is paused. Unpause the container before stopping or killing"
+                    ))
             } catch {
                 req.logger.error("Failed to kill container \(containerId): \(error)")
                 return Response(status: .internalServerError, body: .init(string: "Failed to kill container: \(error)"))

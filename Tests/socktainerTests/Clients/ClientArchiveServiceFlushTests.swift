@@ -69,6 +69,32 @@ struct ClientArchiveServiceFlushTests {
         #expect(fixture.flushCalls.count == 0)
     }
 
+    @Test("a paused container, flushed by /pause, is read as-is; a path only the guest can see is refused")
+    func pausedContainerIsReadAsIs() async throws {
+        let fixture = FlushFixture()
+        defer { fixture.cleanUp() }
+        try fixture.writeRootfs(containerId: "web", files: ["/hello.txt": "hi\n"])
+        let service = fixture.service(writebackOf: [:], intoContainer: "web")
+        let paused = fixture.makeContainer(id: "web", status: .paused)
+
+        _ = try await service.getArchive(container: paused, path: "/hello.txt")
+        _ = try await service.statPath(container: paused, path: "/hello.txt")
+        #expect(fixture.flushCalls.count == 0)
+        await #expect {
+            _ = try await service.statPath(container: paused, path: "/missing")
+        } throws: { error in
+            guard case ClientArchiveError.containerPaused = error else { return false }
+            return true
+        }
+        let withVolume = fixture.makeContainer(id: "web", status: .paused, mounts: ["/data"])
+        await #expect {
+            _ = try await service.getArchive(container: withVolume, path: "/data/x")
+        } throws: { error in
+            guard case ClientArchiveError.containerPaused = error else { return false }
+            return true
+        }
+    }
+
     @Test("a flush that never returns does not hold getArchive or statPath past the cap")
     func stuckFlushIsCapped() async throws {
         let fixture = FlushFixture()
@@ -687,7 +713,7 @@ private struct FlushFixture {
             appSupportPath: appSupport, flushTimeout: flushTimeout, flushGuest: flush, flushBreaker: breaker)
     }
 
-    func makeContainer(id: String, status: RuntimeStatus) -> ContainerSnapshot {
+    func makeContainer(id: String, status: RuntimeStatus, mounts: [String] = []) -> ContainerSnapshot {
         let proc = ProcessConfiguration(
             executable: "/bin/sh", arguments: [], environment: [],
             workingDirectory: "/", terminal: false, user: .id(uid: 0, gid: 0)
@@ -696,10 +722,11 @@ private struct FlushFixture {
             reference: "busybox:latest",
             descriptor: Descriptor(mediaType: "application/vnd.oci.image.index.v1+json", digest: "sha256:abc", size: 0)
         )
-        return ContainerSnapshot(
-            configuration: ContainerConfiguration(id: id, image: img, process: proc),
-            status: status, networks: [], startedDate: nil
-        )
+        var config = ContainerConfiguration(id: id, image: img, process: proc)
+        config.mounts = mounts.map {
+            Filesystem.volume(name: "v", format: "ext4", source: "/tmp/v", destination: $0, options: [], sync: .nosync)
+        }
+        return ContainerSnapshot(configuration: config, status: status, networks: [], startedDate: nil)
     }
 
     func writeRootfs(containerId: String, files: [String: String]) throws {

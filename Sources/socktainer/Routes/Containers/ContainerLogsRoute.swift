@@ -156,7 +156,7 @@ extension ContainerLogsRoute {
                         }
                         if !gotData {
                             let current = try? await logFollowClient.get(id: container.id)
-                            if current == nil || current?.status != .running { break }
+                            if current?.status.isActive != true { break }
                             try? await Task.sleep(for: .milliseconds(150))
                         }
                     }

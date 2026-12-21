@@ -68,8 +68,7 @@ struct InfoRoute: RouteCollection {
             let info = SystemInfo(
                 Containers: allContainers.count,
                 ContainersRunning: allContainers.filter { $0.status == RuntimeStatus.running }.count,
-                // Apple container doesn't support pausing containers
-                ContainersPaused: 0,
+                ContainersPaused: allContainers.filter { $0.status == RuntimeStatus.paused }.count,
                 ContainersStopped: allContainers.filter { $0.status == RuntimeStatus.stopped }.count,
                 Images: try await imageClient.list().count,
                 DockerRootDir: health.dockerRootDir,

@@ -39,6 +39,49 @@ struct ContainerDeleteForceTests {
         #expect(!calls.contains("delete"), "A rejected delete must not remove the container")
     }
 
+    @Test("Deleting a paused container without force says to unpause it first")
+    func pausedWithoutForceConflicts() async throws {
+        let log = CallLog()
+        let mock = RecordingDeleteMock(snapshot: Self.snapshot(id: "paused-ctr", status: .paused), log: log)
+
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[EventBroadcasterKey.self] = EventBroadcaster()
+            try app.register(collection: ContainerDeleteRoute(client: mock))
+
+            try await app.testing().test(.DELETE, "/v1.51/containers/paused-ctr") { res async in
+                #expect(res.status == .conflict)
+                #expect(res.body.string.contains("container is paused: unpause and then stop the container"))
+            }
+        }
+
+        let calls = await log.calls
+        #expect(!calls.contains("stop") && !calls.contains("delete"))
+    }
+
+    @Test("Deleting a paused container with force stops then deletes it")
+    func pausedWithForceStopsAndDeletes() async throws {
+        let log = CallLog()
+        let mock = RecordingDeleteMock(snapshot: Self.snapshot(id: "paused-force", status: .paused), log: log)
+
+        try await withApp(configure: { _ in }) { app in
+            let regexRouter = app.regexRouter(with: app.logger)
+            app.setRegexRouter(regexRouter)
+            regexRouter.installMiddleware(on: app)
+            app.storage[EventBroadcasterKey.self] = EventBroadcaster()
+            try app.register(collection: ContainerDeleteRoute(client: mock))
+
+            try await app.testing().test(.DELETE, "/v1.51/containers/paused-force?force=1") { res async in
+                #expect(res.status == .noContent)
+            }
+        }
+
+        #expect(await log.calls.contains("stop"))
+        #expect(await log.calls.contains("delete"))
+    }
+
     @Test(
         "Deleting a running container with force set stops then deletes it",
         arguments: ["force=1", "force=true"])

@@ -128,14 +128,17 @@ extension ContainerListRoute {
                     } else {
                         baseStatus = "Up"
                     }
+                case .paused:
+                    baseStatus = container.startedDate.map { "Up \(Self.humanReadableAge(since: $0)) (Paused)" } ?? "Up (Paused)"
                 case .stopped:
                     baseStatus = mobyState == "created" ? "Created" : "Exited"
                 default:
                     baseStatus = mobyState
                 }
                 let statusStr: String
-                if let health = await req.application.storage[HealthCheckManagerKey.self]?.currentHealth(
-                    for: container.id)
+                if container.status != .paused,
+                    let health = await req.application.storage[HealthCheckManagerKey.self]?.currentHealth(
+                        for: container.id)
                 {
                     // Match Docker's format: "Up 2 minutes (healthy)" not "(health: healthy)"
                     statusStr = "\(baseStatus) (\(health.Status))"
