@@ -53,6 +53,7 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil, dnsPortCLI: In
     }
 
     let containerClient = ClientContainerService()
+    await AutoRemoveGuestProbe.shared.use(containerClient)
     // socktainer's own state, apart from Apple Container's data when --state-dir says so.
     let stateDirectory = app.stateDirectory
     try await RestartPolicyOverrideStore.shared.configure(

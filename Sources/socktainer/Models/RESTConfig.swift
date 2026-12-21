@@ -122,7 +122,6 @@ struct HostConfig: Content {
         restartPolicy: RestartPolicy? = nil,
         portBindings: [String: [PortBinding]]? = nil,
         memory: Int? = nil,
-        networkMode: String? = nil,
         autoRemove: Bool? = nil,
         ulimits: [Ulimit]? = nil
     ) {

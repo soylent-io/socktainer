@@ -37,9 +37,15 @@ actor ExternalEventWatcher {
             pending = []
 
             do {
+                let rebuildsBefore = await RebuildingContainers.shared.currentGeneration
+                let rebuildingBefore = await RebuildingContainers.shared.rebuilt(since: rebuildsBefore)
                 let snapshots = ClientContainerService.withoutDNSSidecars(try await ContainerClient().list())
-                let current = Dictionary(snapshots.map { (DockerContainerID.hexId(for: $0), $0) }, uniquingKeysWith: { first, _ in first })
+                var current = Dictionary(snapshots.map { (DockerContainerID.hexId(for: $0), $0) }, uniquingKeysWith: { first, _ in first })
                 if let previousContainers {
+                    // Also one whose rebuild began and ended around the list.
+                    current = Self.carryingRebuilt(
+                        previous: previousContainers, current: current,
+                        rebuilding: rebuildingBefore.union(await RebuildingContainers.shared.rebuilt(since: rebuildsBefore)))
                     pending += Self.containerTransitions(previous: previousContainers, current: current)
                 }
                 previousContainers = current
@@ -89,6 +95,18 @@ actor ExternalEventWatcher {
             result.append(.containerEvent("destroy", container: container))
         }
         return result
+    }
+
+    /// `current` with the containers `replace` has out for a moment, so they are neither
+    /// destroyed nor created.
+    static func carryingRebuilt(
+        previous: [String: ContainerSnapshot], current: [String: ContainerSnapshot], rebuilding: Set<String>
+    ) -> [String: ContainerSnapshot] {
+        var current = current
+        for (id, container) in previous where current[id] == nil && rebuilding.contains(container.id) {
+            current[id] = container
+        }
+        return current
     }
 
     /// Image events between two polls of `[reference: digest]`, shaped like the image routes' events.
