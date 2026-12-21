@@ -7,6 +7,8 @@ public enum MobyContainerStatus {
         switch appleStatus {
         case .running:
             return "running"
+        case .paused:
+            return "paused"
         case .stopped:
             return "exited"
         case .stopping:
