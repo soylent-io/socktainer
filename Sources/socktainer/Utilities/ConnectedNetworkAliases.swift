@@ -43,6 +43,14 @@ final class ConnectedNetworkAliases: @unchecked Sendable {
         lock.withLock { owners[nativeId] }
     }
 
+    /// Moves what is recorded for a renamed container to its new native id.
+    func move(from oldId: String, to newId: String) {
+        lock.withLock {
+            aliases[newId] = aliases.removeValue(forKey: oldId)
+            owners[newId] = owners.removeValue(forKey: oldId)
+        }
+    }
+
     /// Drops everything recorded for `nativeId`, once the container is gone.
     func forget(nativeId: String) {
         lock.withLock {
@@ -50,4 +58,8 @@ final class ConnectedNetworkAliases: @unchecked Sendable {
             owners[nativeId] = nil
         }
     }
+}
+
+extension ConnectedNetworkAliases: NativeIdKeyed {
+    func renameNativeId(from oldId: String, to newId: String) async { move(from: oldId, to: newId) }
 }

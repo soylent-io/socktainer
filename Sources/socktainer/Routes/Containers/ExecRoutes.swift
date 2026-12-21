@@ -20,6 +20,8 @@ actor ExecManager {
         let env: [String]
         let user: String?
         let workingDir: String?
+        /// The container's native id at create, to look it up by first.
+        var nativeId: String? = nil
     }
 
     private var storage: [String: ExecConfig] = [:]
@@ -219,7 +221,8 @@ struct ExecRoute: RouteCollection {
             }
 
             let config = ExecManager.ExecConfig(
-                containerId: containerId,
+                // Its Docker id, as moby reports it: a name may be another container's by its start.
+                containerId: DockerContainerID.hexId(for: container),
                 cmd: cmd,
                 attachStdin: body.AttachStdin ?? false,
                 attachStdout: body.AttachStdout ?? true,
@@ -228,7 +231,8 @@ struct ExecRoute: RouteCollection {
                 detach: false,
                 env: body.Env ?? [],
                 user: body.User,
-                workingDir: body.WorkingDir
+                workingDir: body.WorkingDir,
+                nativeId: container.id
             )
 
             let id = await ExecManager.shared.create(config: config)
@@ -286,7 +290,7 @@ struct ExecRoute: RouteCollection {
                 throw Abort(.notFound, reason: "Exec process not found")
             }
 
-            guard let container = try await client.getContainer(id: config.containerId) else {
+            guard let container = try await client.getContainer(hexId: config.containerId, nativeId: config.nativeId) else {
                 // Docker phrasing ("No such container: <id>") is load-bearing — see the
                 // matching comment in ContainerInspectRoute.
                 throw Abort(.notFound, reason: "No such container: \(config.containerId)")

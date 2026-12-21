@@ -616,6 +616,8 @@ extension ContainerCreateRoute {
             // the container is later rebuilt to carry pre-start files.
             labelsWithTimestamp[AppleContainerTimestampResolver.legacyCreationTimestampLabel] =
                 String(Date().timeIntervalSince1970)
+            // And keep it across a rename.
+            labelsWithTimestamp[DockerContainerID.idSeedLabel] = containerConfiguration.id
             containerConfiguration.labels = labelsWithTimestamp
 
             var resolvedMounts: [Filesystem] = []

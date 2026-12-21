@@ -1,3 +1,5 @@
+import ContainerResource
+import ContainerizationError
 import Foundation
 import Logging
 import Testing
@@ -106,6 +108,67 @@ struct PreStartInjectionStoreTests {
         #expect(try Data(contentsOf: URL(fileURLWithPath: staged[0].hostPath)) == Data("key".utf8))
         #expect(await store.createOptions(containerId: "web-1").autoRemove)
         #expect(await !store.createOptions(containerId: "tmp_web-1").autoRemove)
+    }
+
+    @Test("a container renamed with its staged files mounted reads them from the new name; the old name starts afresh")
+    func moveRewritesMountedFiles() async throws {
+        let storage = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let source = storage.appendingPathComponent("payload")
+        try Data("key".utf8).write(to: source)
+
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        try await store.stage(containerId: "ran-1", guestPath: "/etc/k", source: source, mode: 0o600)
+        // Applied by a start: the container mounts the staged file.
+        let mounted = try await store.mounts(containerId: "ran-1")
+        let volume = Filesystem.virtiofs(source: "/data", destination: "/data", options: [])
+
+        let renamed = try await store.mounts(mounted + [volume], movedFrom: "ran-1", to: "ran-2")
+        try await store.move(from: "ran-1", to: "ran-2")
+
+        #expect(try Data(contentsOf: URL(fileURLWithPath: renamed[0].source)) == Data("key".utf8))
+        #expect(renamed[1].source == "/data")
+        #expect(
+            ClientContainerService.mountsWithPreStartInjections(renamed, staged: try await store.mounts(containerId: "ran-2")) == nil,
+            "it starts with its files, nothing left to apply")
+        let oldRoot = URL(fileURLWithPath: mounted[0].source).deletingLastPathComponent().deletingLastPathComponent()
+        #expect(!FileManager.default.fileExists(atPath: oldRoot.path), "the old name's directory is gone")
+
+        try Data("other".utf8).write(to: source)
+        try await store.stage(containerId: "ran-1", guestPath: "/etc/k", source: source, mode: 0o600)
+        let fresh = try await store.mounts(containerId: "ran-1")
+        #expect(fresh[0].source != renamed[0].source)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: renamed[0].source)) == Data("key".utf8))
+    }
+
+    @Test("a rename takes no name a create claims, and no create takes the name a rename is moving to")
+    func renameAndCreateRace() async throws {
+        let storage = temporaryStorage()
+        defer { try? FileManager.default.removeItem(at: storage) }
+        let source = storage.appendingPathComponent("payload")
+        try Data("key".utf8).write(to: source)
+        let store = PreStartInjectionStore()
+        await store.configure(storageDirectory: storage, logger: Logger(label: "test"))
+        try await store.stage(containerId: "old", guestPath: "/etc/k", source: source, mode: 0o600)
+        await store.confirm(try await store.claimCreateOptions(containerId: "old", autoRemove: true))
+
+        // A create of "new" in flight: the rename to it is refused, with nothing moved.
+        let racing = try await store.claimCreateOptions(containerId: "new", autoRemove: false)
+        await #expect(throws: ClientContainerError.self) { try await store.move(from: "old", to: "new") }
+        #expect(try await store.pending(containerId: "old").count == 1)
+        #expect(await store.createOptions(containerId: "old").autoRemove)
+        await store.withdraw(racing)
+
+        // Renaming to "new": a create of "new" is refused until the rename is undone or done.
+        try await store.move(from: "old", to: "new")
+        await #expect(throws: ContainerizationError.self) { try await store.claimCreateOptions(containerId: "new", autoRemove: false) }
+        try await store.moveBack(from: "new", to: "old")
+        #expect(await store.createOptions(containerId: "old").autoRemove)
+        await store.withdraw(try await store.claimCreateOptions(containerId: "new", autoRemove: false))
+        try await store.move(from: "old", to: "new")
+        await store.release(name: "new")
+        await store.withdraw(try await store.claimCreateOptions(containerId: "new", autoRemove: false))
     }
 
     @Test("a create that fails on a taken name leaves the existing container's options and files")

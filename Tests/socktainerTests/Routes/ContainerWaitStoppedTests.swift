@@ -154,4 +154,33 @@ struct ContainerWaitStoppedTests {
         #expect(result.StatusCode == 7)
         continuation.finish()
     }
+
+    @Test("once its id is known, only its own die event resolves the wait, not one for a container that took its name")
+    func dieEventOfRenamedContainer() async throws {
+        let identifier = "wait-die-renamed"
+        let hexId = String(repeating: "d", count: 64)
+        await ContainerExitCodeStore.shared.remove(id: identifier)
+        let stopped = try snapshot(id: identifier, status: .stopped)
+        let client = LifecycleClient(running: stopped, stopped: stopped, runningPolls: 0)
+
+        let (stream, continuation) = AsyncStream.makeStream(of: DockerEvent.self)
+        continuation.yield(
+            DockerEvent.simpleEvent(
+                id: String(repeating: "e", count: 64), type: "container", status: "die", name: identifier,
+                extraAttributes: ["exitCode": "9"]))
+        continuation.yield(
+            DockerEvent.simpleEvent(
+                id: hexId, type: "container", status: "die", name: "renamed", extraAttributes: ["exitCode": "7"]))
+
+        let result = await ContainerWaitRoute.resolveNotRunning(
+            containerId: identifier,
+            client: client,
+            renamed: (nativeId: identifier, hexId: hexId),
+            events: stream,
+            storeTimeoutNs: 30_000_000_000
+        )
+
+        #expect(result.StatusCode == 7)
+        continuation.finish()
+    }
 }

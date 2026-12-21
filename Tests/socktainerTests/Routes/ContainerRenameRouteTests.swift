@@ -1,5 +1,6 @@
 import ContainerAPIClient
 import ContainerResource
+import ContainerizationError
 import Foundation
 import Testing
 import Vapor
@@ -77,6 +78,7 @@ struct ContainerRenameRouteTests {
             (ClientContainerError.notFound(id: "web-1"), HTTPStatus.notFound),
             (ClientContainerError.nameConflict("db-1"), HTTPStatus.conflict),
             (ClientContainerError.renameRequiresUnstarted(id: "web-1"), HTTPStatus.conflict),
+            (ClientContainerError.renameRequiresStopped(id: "web-1"), HTTPStatus.conflict),
             (ClientContainerError.invalidName("bad name"), HTTPStatus.badRequest),
         ])
     func mapsErrors(failure: ClientContainerError, status: HTTPStatus) async throws {
@@ -85,5 +87,90 @@ struct ContainerRenameRouteTests {
                 #expect(res.status == status)
             }
         }
+    }
+
+    @Test("a container mounting its staged files is rebuilt to move them, and refused once it ran")
+    func renamePathFollowsStagedMounts() throws {
+        func path(seeded: Bool = true, staged: Bool, ran: Bool) throws -> ClientContainerService.RenamePath {
+            try ClientContainerService.renamePath(id: "web-1", seeded: seeded, stagedMounts: staged, ran: ran)
+        }
+        #expect(try path(staged: false, ran: true) == .native)
+        #expect(try path(staged: true, ran: false) == .rebuild)
+        #expect(try path(seeded: false, staged: false, ran: false) == .rebuild)
+        #expect(throws: ClientContainerError.self) { try path(staged: true, ran: true) }
+        do {
+            _ = try path(staged: true, ran: true)
+        } catch let error as ClientContainerError {
+            #expect(error.isConflict)
+        }
+    }
+
+    @Test("container's rename errors map to the client's")
+    func mapsContainerErrors() {
+        func mapped(_ code: ContainerizationError.Code) -> String {
+            String(describing: ClientContainerService.renameError(ContainerizationError(code, message: "m"), oldId: "web-1", newId: "db-1"))
+        }
+        #expect(mapped(.notFound) == String(describing: ClientContainerError.notFound(id: "web-1")))
+        #expect(mapped(.exists) == String(describing: ClientContainerError.nameConflict("db-1")))
+        #expect(mapped(.invalidState) == String(describing: ClientContainerError.renameRequiresStopped(id: "web-1")))
+        #expect(mapped(.invalidArgument) == String(describing: ClientContainerError.conflict(id: "web-1", reason: "m")))
+    }
+
+    @Test("staged files move before the rename, and back if it fails; a failed move renames nothing")
+    func renamingMovesStoreFirst() async throws {
+        struct Failed: Error {}
+        let log = RenameLog()
+        let old = "rn-\(UUID().uuidString.prefix(8).lowercased())"
+        let new = old + "-new"
+        try await ClientContainerService.renaming(from: old, to: new, move: { await log.add("move \($0)>\($1)") }) {
+            await log.add("rename")
+        }
+        #expect(await log.take() == ["move \(old)>\(new)", "rename"])
+
+        await #expect(throws: Failed.self) {
+            try await ClientContainerService.renaming(from: old, to: new, move: { await log.add("move \($0)>\($1)") }) {
+                await log.add("rename")
+                throw Failed()
+            }
+        }
+        #expect(await log.take() == ["move \(old)>\(new)", "rename", "move \(new)>\(old)"])
+
+        await #expect(throws: Failed.self) {
+            try await ClientContainerService.renaming(from: old, to: new, move: { _, _ in throw Failed() }) {
+                await log.add("rename")
+            }
+        }
+        #expect(await log.take().isEmpty)
+    }
+
+    @Test("a renamed container keeps its connect aliases, exit code and cache entry; its old name keeps none")
+    func renamingMovesNativeState() async throws {
+        let old = "rn-\(UUID().uuidString.prefix(8).lowercased())"
+        let new = old + "-new"
+        ConnectedNetworkAliases.shared.set(nativeId: old, network: "n", aliases: ["db"])
+        ConnectedNetworkAliases.shared.setOwner(nativeId: old, ip: "10.0.0.5")
+        await ContainerExitCodeStore.shared.set(id: old, code: 3)
+        await ContainerInfoCache.shared.set(hexId: "hex-\(old)", nativeId: old, image: "alpine", labels: [:])
+        try await ClientContainerService.renaming(from: old, to: new, move: { _, _ in }) {}
+        #expect(ConnectedNetworkAliases.shared.all(nativeId: new) == ["db"])
+        #expect(ConnectedNetworkAliases.shared.owner(nativeId: new) == "10.0.0.5")
+        #expect(ConnectedNetworkAliases.shared.all(nativeId: old).isEmpty)
+        #expect(ConnectedNetworkAliases.shared.owner(nativeId: old) == nil)
+        #expect(await ContainerExitCodeStore.shared.get(id: new) == 3)
+        #expect(await ContainerExitCodeStore.shared.get(id: old) == nil)
+        #expect(await ContainerInfoCache.shared.get(id: old) == nil)
+        #expect(await ContainerInfoCache.shared.get(id: new)?.nativeId == new)
+        #expect(await ContainerInfoCache.shared.get(id: "hex-\(old)")?.nativeId == new)
+        ConnectedNetworkAliases.shared.forget(nativeId: new)
+        await ContainerInfoCache.shared.remove(id: new)
+    }
+}
+
+private actor RenameLog {
+    private var entries: [String] = []
+    func add(_ entry: String) { entries.append(entry) }
+    func take() -> [String] {
+        defer { entries = [] }
+        return entries
     }
 }

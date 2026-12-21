@@ -96,6 +96,17 @@ actor HealthCheckManager {
         pauses.removeValue(forKey: containerId)
     }
 
+    /// A stopped container renamed: its last status and log go with it, and its loop
+    /// stops, so a new container under the old name starts its own. Its next start
+    /// starts one under the new name.
+    func rename(from oldId: String, to newId: String) {
+        guard oldId != newId else { return }
+        tasks.removeValue(forKey: oldId)?.cancel()
+        statuses[newId] = statuses.removeValue(forKey: oldId)
+        logs[newId] = logs.removeValue(forKey: oldId)
+        pauses.removeValue(forKey: oldId)
+    }
+
     /// Parses Docker's `Test` field into a runnable command vector.
     /// Returns nil for empty input or `["NONE"]` (the disable sentinel).
     static func parseTest(_ test: [String]?) -> [String]? {
@@ -337,4 +348,8 @@ actor HealthCheckManager {
             return (wait: { try await process.wait() }, kill: { try? await process.kill(SIGTERM) })
         }
     }
+}
+
+extension HealthCheckManager: NativeIdKeyed {
+    func renameNativeId(from oldId: String, to newId: String) { rename(from: oldId, to: newId) }
 }

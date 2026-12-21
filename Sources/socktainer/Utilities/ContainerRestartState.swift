@@ -12,7 +12,17 @@ actor ContainerRestartState {
     /// Stops answered 304 while a restart was pending, for the restart to honour once started.
     private var stoppedWhilePending: Set<String> = []
     private var backoffMillis: [String: UInt64] = [:]
+    /// From one counter, so a renamed container's generation never matches a stale task's
+    /// on its new name.
     private var generation: [String: Int] = [:]
+    private var lastGeneration = 0
+
+    private func nextGeneration() -> Int {
+        lastGeneration += 1
+        return lastGeneration
+    }
+    /// Exit observers armed per container (`beginWatchingExit`).
+    private var exitWatchers: [String: Int] = [:]
     /// The run a restart is stopping: its generation, and the one in its place meanwhile.
     private var suspended: [String: (observed: Int, by: Int)] = [:]
 
@@ -102,8 +112,9 @@ actor ContainerRestartState {
     /// Begins a run in the current lifecycle, observed at the generation returned, which only the
     /// start that launched or adopted it gets.
     func newRun(id: String) -> Int {
-        generation[id, default: 0] += 1
-        return generation[id, default: 0]
+        let next = nextGeneration()
+        generation[id] = next
+        return next
     }
 
     /// Suspends the current run while a restart stops it: its observer waits (`observes`) until
@@ -136,6 +147,40 @@ actor ContainerRestartState {
         pendingRestart.remove(id)
         stoppedWhilePending.remove(id)
         backoffMillis.removeValue(forKey: id)
-        generation[id] = (generation[id] ?? 0) + 1
+        generation[id] = nextGeneration()
+    }
+
+    /// An exit observer was armed for `id`: until it ends, its exit isn't handled.
+    func beginWatchingExit(id: String) {
+        exitWatchers[id, default: 0] += 1
+    }
+
+    func endWatchingExit(id: String) {
+        let left = (exitWatchers[id] ?? 0) - 1
+        exitWatchers[id] = left > 0 ? left : nil
+    }
+
+    enum ExitHandling: Equatable { case handled, handling, restartPending }
+
+    /// Whether a stopped container's exit is handled: its observers ended, and no restart is pending.
+    func exitHandling(id: String) -> ExitHandling {
+        if pendingRestart.contains(id) { return .restartPending }
+        return exitWatchers[id] == nil ? .handled : .handling
+    }
+}
+
+extension ContainerRestartState: NativeIdKeyed {
+    /// The old name's generation moves on, as on a delete, so nothing left on it acts on a new
+    /// container that takes it.
+    func renameNativeId(from oldId: String, to newId: String) {
+        if explicitlyStopped.remove(oldId) != nil { explicitlyStopped.insert(newId) }
+        if pendingRestart.remove(oldId) != nil { pendingRestart.insert(newId) }
+        if stoppedWhilePending.remove(oldId) != nil { stoppedWhilePending.insert(newId) }
+        attempts[newId] = attempts.removeValue(forKey: oldId)
+        backoffMillis[newId] = backoffMillis.removeValue(forKey: oldId)
+        exitWatchers[newId] = exitWatchers.removeValue(forKey: oldId)
+        // 0 as `currentGeneration` gave it out, e.g. to recovery.
+        generation[newId] = generation[oldId] ?? 0
+        generation[oldId] = nextGeneration()
     }
 }

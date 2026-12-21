@@ -107,6 +107,32 @@ struct HealthCheckManagerTests {
         #expect(await mgr.currentHealth(for: "c1") == nil)
     }
 
+    @Test("a rename takes the status along and stops the loop; the old name starts afresh")
+    func renameMovesStatusAndStopsLoop() async throws {
+        let probes = CallCounter()
+        let mgr = HealthCheckManager(
+            probe: { _, _, _ in
+                await probes.increment()
+                return 0
+            },
+            intervalFloorNs: 1_000_000
+        )
+        let cfg = HealthcheckConfig(Test: ["CMD", "true"], Interval: 1_000_000, Timeout: 1_000_000_000, Retries: 3, StartPeriod: nil)
+        await mgr.start(containerId: "old", config: cfg)
+        #expect(try await pollUntil(timeoutSeconds: 10) { await mgr.currentHealth(for: "old")?.Status == "healthy" })
+        await mgr.rename(from: "old", to: "new")
+        #expect(await mgr.currentHealth(for: "new")?.Status == "healthy")
+        #expect(await mgr.currentHealth(for: "old") == nil)
+        try await Task.sleep(for: .milliseconds(50))
+        let settled = await probes.value
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await probes.value == settled, "the old loop stopped")
+        await mgr.start(containerId: "old", config: cfg)
+        #expect(await mgr.currentHealth(for: "old")?.Status == "starting", "a new container under the old name starts its own")
+        await mgr.stop(containerId: "old")
+        await mgr.stop(containerId: "new")
+    }
+
     @Test("start is idempotent")
     func startIdempotent() async {
         let mgr = HealthCheckManager(

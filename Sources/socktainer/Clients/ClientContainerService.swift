@@ -24,14 +24,27 @@ actor ContainerExitCodeStore {
     private var exits: [String: Exit] = [:]
     /// The generation of the run last launched or adopted.
     private var runs: [String: Int] = [:]
-    /// The first generation of a container that reuses a deleted one's name.
-    private var firstGenerations: [String: Int] = [:]
+    /// The generations of the runs whose exit is not recorded yet; an entry, maybe empty, from the
+    /// container's create or first launch on. Only their codes are taken: a deleted container that
+    /// had the name may still record one.
+    private var openRuns: [String: Set<Int>] = [:]
     /// Those awaiting an exit of a generation from `since` on.
     private var waiters: [String: [(since: Int, continuation: CheckedContinuation<Int32, Never>)]] = [:]
+    /// Generations come from one counter, so a renamed container's never matches what a
+    /// container that had its new name left behind.
+    private var lastGeneration = 0
 
-    /// Returns the current exit-code generation token for `id`.
+    private func nextGeneration() -> Int {
+        lastGeneration += 1
+        return lastGeneration
+    }
+
+    /// `id`'s exit-code generation token, from the counter once handed out, so it can go with a rename.
     func currentGeneration(id: String) -> Int {
-        generations[id, default: 0]
+        if let generation = generations[id] { return generation }
+        let generation = nextGeneration()
+        generations[id] = generation
+        return generation
     }
 
     /// Records the exit of the run of `generation`. Returns whether that run is the current one;
@@ -40,7 +53,7 @@ actor ContainerExitCodeStore {
     @discardableResult
     func set(id: String, code: Int32, generation: Int, alias: String? = nil) -> Bool {
         guard generation == currentGeneration(id: id) else {
-            if generation >= firstGenerations[id, default: 0], generation > exits[id]?.generation ?? -1 {
+            if openRuns[id]?.contains(generation) == true, generation > exits[id]?.generation ?? -1 {
                 record(id: id, Exit(generation: generation, code: code))
             }
             return false
@@ -56,6 +69,7 @@ actor ContainerExitCodeStore {
 
     private func record(id: String, _ exit: Exit) {
         exits[id] = exit
+        openRuns[id]?.remove(exit.generation)
         // Resume anyone awaiting this container's exit code (e.g. the die-event observer),
         // delivering the authoritative recorded value rather than a timed-poll fallback.
         guard let waiting = waiters.removeValue(forKey: id) else { return }
@@ -74,6 +88,24 @@ actor ContainerExitCodeStore {
         exits[id].flatMap { $0.generation >= since ? $0.code : nil }
     }
 
+    /// Moves a renamed container's codes to its new native id, its generation too, so a
+    /// `waitBaseline` still holds. The old name gets a new generation.
+    func move(from oldId: String, to newId: String) {
+        exits[newId] = exits.removeValue(forKey: oldId)
+        runs[newId] = runs.removeValue(forKey: oldId)
+        openRuns[newId] = openRuns.removeValue(forKey: oldId)
+        let generation = currentGeneration(id: oldId)
+        generations[newId] = generation
+        generations[oldId] = nextGeneration()
+        // Those already waiting under the new name get its next code too.
+        let waiting = waiters.removeValue(forKey: newId) ?? []
+        waiters[newId] = waiting.map { (min($0.since, generation), $0.continuation) } + (waiters.removeValue(forKey: oldId) ?? [])
+    }
+
+    func waiterCount(id: String) -> Int {
+        waiters[id]?.count ?? 0
+    }
+
     /// The generation from which on an exit answers a wait beginning now: a run a new start
     /// replaces meanwhile still does. `next-exit` skips a code already recorded.
     func waitBaseline(id: String, nextExit: Bool) -> Int {
@@ -87,7 +119,7 @@ actor ContainerExitCodeStore {
 
     /// Opens a new generation, which hides the code recorded.
     func remove(id: String) {
-        generations[id, default: 0] += 1
+        generations[id] = nextGeneration()
     }
 
     /// Whether anyone awaits an exit of `id`.
@@ -100,14 +132,14 @@ actor ContainerExitCodeStore {
     func forget(id: String) {
         exits.removeValue(forKey: id)
         runs.removeValue(forKey: id)
-        generations[id, default: 0] += 1
-        firstGenerations[id] = generations[id]
+        openRuns[id] = []
+        generations[id] = nextGeneration()
     }
 
     /// Records the code of a stopped container's last run in an earlier daemon, unless it was
     /// started since.
     func restore(id: String, code: Int32) {
-        if generations[id] == nil { set(id: id, code: code) }
+        if openRuns[id] == nil, exits[id] == nil { set(id: id, code: code) }
     }
 
     /// Opens a generation for a run about to launch and returns it. The previous code is hidden
@@ -116,12 +148,14 @@ actor ContainerExitCodeStore {
         remove(id: id)
         // The attach monitor also records under the hex id, so a next-exit wait by it needs a new generation too.
         remove(id: hexId)
+        if openRuns[id] == nil { openRuns[id] = [] }
         return currentGeneration(id: id)
     }
 
     /// The run of the current generation began.
     func started(id: String) {
         runs[id] = currentGeneration(id: id)
+        openRuns[id, default: []].insert(currentGeneration(id: id))
     }
 
     /// Whether the current run was launched or adopted and has not recorded its exit.
@@ -199,6 +233,10 @@ actor ContainerExitCodeStore {
     }
 }
 
+extension ContainerExitCodeStore: NativeIdKeyed {
+    func renameNativeId(from oldId: String, to newId: String) { move(from: oldId, to: newId) }
+}
+
 protocol ClientContainerProtocol: Sendable {
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot]
     func getContainer(id: String) async throws -> ContainerSnapshot?
@@ -225,14 +263,6 @@ protocol ClientContainerProtocol: Sendable {
     func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64)
 }
 
-extension ClientContainerProtocol {
-    /// The container of native id `nativeId` created as `hexId`, not one that took the name since.
-    func getContainer(hexId: String, nativeId: String) async throws -> ContainerSnapshot? {
-        guard let container = try await getContainer(id: nativeId), DockerContainerID.hexId(for: container) == hexId else { return nil }
-        return container
-    }
-}
-
 enum ClientContainerError: Error {
     case notFound(id: String)
     case notRunning(id: String)
@@ -248,6 +278,7 @@ enum ClientContainerError: Error {
     case invalidName(String)
     case nameConflict(String)
     case renameRequiresUnstarted(id: String)
+    case renameRequiresStopped(id: String)
     /// The runtime refuses the change in the container's current setup, e.g. while others share its VM.
     case conflict(id: String, reason: String)
     /// The container whose network namespace this one joins (`container:<reference>`) is gone.
@@ -535,7 +566,11 @@ struct ClientContainerService: ClientContainerProtocol {
     private func startSteps(id: String, hexId: String) -> ContainerStartSteps {
         ContainerStartSteps(
             lookup: {
-                try await self.getContainer(hexId: hexId, nativeId: id)
+                // Not one created under the name since.
+                guard let container = try await self.getContainer(id: id), DockerContainerID.hexId(for: container) == hexId else {
+                    return nil
+                }
+                return container
             },
             checkNetworkContainer: { try await self.checkNetworkContainer(of: $0) },
             prepare: { container in
@@ -548,7 +583,7 @@ struct ClientContainerService: ClientContainerProtocol {
                     return try await self.containerClient.withClient { try await $0.bootstrap(id: id, stdio: stdio) }
                 } catch {
                     guard let container = try? await self.getContainer(id: id) else { throw error }
-                    throw await Self.bootstrapFailure(of: container, error: error, lookup: { try await self.getContainer(id: $0) }) ?? error
+                    throw await Self.bootstrapFailure(of: container, error: error, lookup: { try await self.joinedContainer($0, of: container) }) ?? error
                 }
             })
     }
@@ -640,9 +675,8 @@ struct ClientContainerService: ClientContainerProtocol {
         configuration.mounts = mounts
         let rebuilt = configuration
 
-        // Put back as it was if that fails, so it isn't lost with the containers in its VM.
         try await replace(
-            container, with: rebuilt, restoring: Self.pinningCreation(container), before: "rebuilt with the files copied into it")
+            container, with: rebuilt, options: await Self.createOptions(of: container.id), before: "rebuilt with the files copied into it")
     }
 
     /// Starts a container under its gate. Apple's bootstrap of a booted container and start of a
@@ -871,8 +905,15 @@ struct ClientContainerService: ClientContainerProtocol {
     private func checkNetworkContainer(of container: ContainerSnapshot) async throws {
         // Waits out a rebuild of that one, which takes it out for a moment.
         try await Self.checkNetworkContainer(of: container) { reference in
-            try await ContainerStartSteps.retrying { try await self.getContainer(id: reference) }
+            try await ContainerStartSteps.retrying { try await self.joinedContainer(reference, of: container) }
         }
+    }
+
+    /// The container `reference` (`NetworkContainerMode.reference(of:)`) names, by its pod's name
+    /// first: that is the one, unless `container` joined another guest.
+    private func joinedContainer(_ reference: String, of container: ContainerSnapshot) async throws -> ContainerSnapshot? {
+        let hasHexId = container.configuration.labels[NetworkContainerMode.label] != nil
+        return try await getContainer(hexId: reference, nativeId: hasHexId ? container.configuration.networkContainer : nil)
     }
 
     /// What a failed bootstrap of `container` throws; nil if it was booted by another request.
@@ -915,12 +956,12 @@ struct ClientContainerService: ClientContainerProtocol {
         }
     }
 
-    /// Deletes `container` and creates `replacement` in its place, or `restoring` if that fails,
+    /// Deletes `container` and creates `replacement` in its place, or puts it back if that fails,
     /// then throws. The containers in its VM are deleted first and created again in the new one,
     /// as container won't delete it under them; they never ran, as it never did. One that ran
     /// has a rootfs this would lose, which is a 409.
     private func replace(
-        _ container: ContainerSnapshot, with replacement: ContainerConfiguration, restoring: ContainerConfiguration?,
+        _ container: ContainerSnapshot, with replacement: ContainerConfiguration, options: ContainerCreateOptions,
         before operation: String
     ) async throws {
         let all = try await containerClient.withClient { try await $0.list() }
@@ -941,7 +982,7 @@ struct ClientContainerService: ClientContainerProtocol {
         let rebuilt = [container.id, replacement.id] + guests.map(\.id)
         await RebuildingContainers.shared.insert(rebuilt)
         do {
-            try await rebuild(container, guests: guests, with: replacement, restoring: restoring, before: operation)
+            try await rebuild(container, guests: guests, with: replacement, options: options, before: operation)
         } catch {
             await RebuildingContainers.shared.remove(rebuilt)
             throw error
@@ -963,11 +1004,11 @@ struct ClientContainerService: ClientContainerProtocol {
 
     private func rebuild(
         _ container: ContainerSnapshot, guests: [ContainerSnapshot], with replacement: ContainerConfiguration,
-        restoring: ContainerConfiguration?, before operation: String
+        options: ContainerCreateOptions, before operation: String
     ) async throws {
         let kernel = try await ClientKernel.getDefaultKernel(for: .current)
-        // Read before anything is deleted: container's own record goes with the bundle.
-        let options = await Self.createOptions(of: container.id)
+        // Pinned before anything is deleted, as the guests are below.
+        let original = Self.pinningCreation(container)
 
         // Read before its guests go: container removes an --rm one with them, bundle included.
         let goesWithGuests = !guests.isEmpty && options.autoRemove
@@ -994,8 +1035,7 @@ struct ClientContainerService: ClientContainerProtocol {
         do {
             try await containerClient.withClient { try await $0.create(configuration: replacement, options: options, kernel: kernel) }
         } catch {
-            guard let restoring,
-                (try? await containerClient.withClient { try await $0.create(configuration: restoring, options: options, kernel: kernel) }) != nil
+            guard (try? await containerClient.withClient { try await $0.create(configuration: original, options: options, kernel: kernel) }) != nil
             else {
                 // The container is gone and could not be put back. Say so plainly:
                 // a client told only that start failed would look everywhere else.
@@ -1301,47 +1341,175 @@ struct ClientContainerService: ClientContainerProtocol {
         ConnectedNetworkAliases.shared.forget(nativeId: nativeId)
     }
 
-    /// Apple Container has no rename and identifies containers by name, so a
-    /// rename rebuilds the container under the new name, the same way staged
-    /// files are applied before start. Only a container that never booted can
-    /// be rebuilt without losing anything: one that ran has a private rootfs
-    /// the rebuild would discard. That covers Compose's recreate, which renames
-    /// its freshly created replacement before starting it.
+    /// container renames a stopped container with an id seed (all created since container
+    /// 1.8.0-multiarch.9), keeping its Docker id. Others (`renamePath`) are rebuilt under the new
+    /// name, which only one that never booted survives, as Compose's fresh replacement on recreate:
+    /// the rebuild discards the rootfs. A running or paused one is refused.
     func rename(id: String, newName: String) async throws {
         let newId = ContainerNameUtility.sanitize(newName)
         guard ManagedContainer.nameValid(newId) else {
             throw ClientContainerError.invalidName(newName)
         }
-        try await Self.preStartInjectionAdmission.withSlot {
+        try await Self.admitRename(id, to: newId, lookup: { try await self.getContainer(id: $0) }, admission: Self.preStartInjectionAdmission) { held in
             guard let container = try await self.getContainerWithoutPreparationWait(id: id) else {
                 throw ClientContainerError.notFound(id: id)
             }
             let oldId = container.id
-            guard newId != oldId else { return }
-            if try await self.getContainerWithoutPreparationWait(id: newId)?.id == newId {
-                throw ClientContainerError.nameConflict(newId)
+            // Renamed or replaced since: only starts of the one looked up before are held off.
+            guard oldId == held.id, DockerContainerID.hexId(for: container) == DockerContainerID.hexId(for: held) else { return false }
+            guard try await Self.renameNeeded(container, to: newId, lookup: { try await self.getContainerWithoutPreparationWait(id: $0) }) else {
+                return true
             }
-            let rootfs = AppleContainerTimestampResolver.appSupportURL
-                .appendingPathComponent("containers").appendingPathComponent(oldId)
-                .appendingPathComponent("rootfs.ext4")
-            guard container.status == .stopped, container.startedDate == nil,
-                !FileManager.default.fileExists(atPath: rootfs.path)
-            else {
-                throw ClientContainerError.renameRequiresUnstarted(id: oldId)
+            // It may have run since the last pass; its observer needs the slot to finish.
+            guard try await Self.exitHandled(container) else { return false }
+            let staged = Set(try await PreStartInjectionStore.shared.pending(containerId: oldId).map(\.hostPath))
+            let path = try Self.renamePath(
+                id: oldId, seeded: container.configuration.labels[DockerContainerID.idSeedLabel] != nil,
+                stagedMounts: container.configuration.mounts.contains { staged.contains($0.source) },
+                ran: !container.hasNeverStarted)
+            let hexId = DockerContainerID.hexId(for: container)
+            if path == .native {
+                try await Self.renaming(from: oldId, to: newId, hexId: hexId) {
+                    do {
+                        try await self.containerClient.withClient { try await $0.rename(id: oldId, newId: newId) }
+                    } catch {
+                        throw Self.renameError(error, oldId: oldId, newId: newId)
+                    }
+                }
+                return true
             }
 
             // Keep the Docker id: clients hold it across the rename (Compose starts by it),
             // and pin the creation time it derives from.
-            let original = Self.pinningCreation(container)
-            let restore = original
-            var configuration = original
+            var configuration = Self.pinningCreation(container)
             configuration.id = newId
-            configuration.labels[DockerContainerID.idSeedLabel] = original.labels[DockerContainerID.idSeedLabel] ?? oldId
+            configuration.labels[DockerContainerID.idSeedLabel] = configuration.labels[DockerContainerID.idSeedLabel] ?? oldId
+            configuration.mounts = try await PreStartInjectionStore.shared.mounts(configuration.mounts, movedFrom: oldId, to: newId)
             let renamed = configuration
 
-            // The original is put back if the rename fails, so the container isn't lost.
-            try await self.replace(container, with: renamed, restoring: restore, before: "renamed")
-            try await PreStartInjectionStore.shared.move(from: oldId, to: newId)
+            // Read before the store moves: socktainer's record of them moves with it.
+            let options = await Self.createOptions(of: oldId)
+            try await Self.renaming(from: oldId, to: newId, hexId: hexId) {
+                try await self.replace(container, with: renamed, options: options, before: "renamed")
+            }
+            return true
+        }
+    }
+
+    enum RenamePath: Equatable { case native, rebuild }
+
+    /// How a stopped container is renamed.
+    /// container renames keeping the mounts, so a container that mounts its staged files is
+    /// rebuilt with them moved, which only one that never ran survives. One that ran keeps
+    /// its name: they can't move, and left behind they'd be shared with the next container
+    /// staging under that name.
+    static func renamePath(id: String, seeded: Bool, stagedMounts: Bool, ran: Bool) throws -> RenamePath {
+        if seeded, !stagedMounts { return .native }
+        guard !ran else {
+            guard seeded else { throw ClientContainerError.renameRequiresUnstarted(id: id) }
+            throw ClientContainerError.conflict(
+                id: id, reason: "it ran with files copied in before its first start, which it mounts under its name")
+        }
+        return .rebuild
+    }
+
+    /// Renames `id` to `newId` once its exit is handled, with `body` under `admission`: its exit
+    /// observer looks the container up under it, so that wait is outside. Each pass looks it up
+    /// again. The same name, a taken one, or a container running answer at once. `body` checks
+    /// again under `admission`, given the container whose starts are held off meanwhile
+    /// (`exclusion`), and returns false to have a later pass try again. One being started or
+    /// restarted, or with an attach parked for its start, counts as running.
+    static func admitRename(
+        _ id: String, to newId: String, lookup: (String) async throws -> ContainerSnapshot?,
+        admission: VMLifecycleAdmission, timeout: Duration = .seconds(10), pollInterval: Duration = .milliseconds(50),
+        state: ((String) async -> ContainerRestartState.ExitHandling)? = nil, exclusion: RenameExclusion = .shared,
+        _ body: @Sendable (ContainerSnapshot) async throws -> Bool
+    ) async throws {
+        var firstDeadline: ContinuousClock.Instant?
+        while true {
+            guard let found = try await lookup(id) else { throw ClientContainerError.notFound(id: id) }
+            guard try await renameNeeded(found, to: newId, lookup: lookup) else { return }
+            // Set after the first lookups: they may queue behind another rename or rebuild.
+            let deadline = firstDeadline ?? ContinuousClock.now + timeout
+            firstDeadline = deadline
+            if try await exitHandled(found, state: state) {
+                let renamed = try await exclusion.renaming(DockerContainerID.hexId(for: found)) {
+                    guard await PendingAttachStart.shared.parkedToken(containerId: found.id) == nil else {
+                        throw ClientContainerError.renameRequiresStopped(id: found.id)
+                    }
+                    return try await admission.withSlot { try await body(found) }
+                }
+                guard let renamed else { throw ClientContainerError.renameRequiresStopped(id: found.id) }
+                if renamed { return }
+            }
+            guard ContinuousClock.now < deadline else { throw ClientContainerError.renameRequiresStopped(id: found.id) }
+            try await Task.sleep(for: pollInterval)
+        }
+    }
+
+    /// Whether `container` needs renaming to `newId`; throws if the name is taken or it runs.
+    /// One stopping is waited for.
+    static func renameNeeded(
+        _ container: ContainerSnapshot, to newId: String, lookup: (String) async throws -> ContainerSnapshot?
+    ) async throws -> Bool {
+        guard newId != container.id else { return false }
+        if try await lookup(newId)?.id == newId { throw ClientContainerError.nameConflict(newId) }
+        guard container.status == .stopped || container.status == .stopping else {
+            guard container.configuration.labels[DockerContainerID.idSeedLabel] != nil else {
+                throw ClientContainerError.renameRequiresUnstarted(id: container.id)
+            }
+            throw ClientContainerError.renameRequiresStopped(id: container.id)
+        }
+        return true
+    }
+
+    /// Whether `container` is stopped and its exit handled: its exit observers, which hold its
+    /// native id, ended. One with a restart pending is restarting, not stopped.
+    static func exitHandled(
+        _ container: ContainerSnapshot, state: ((String) async -> ContainerRestartState.ExitHandling)? = nil
+    ) async throws -> Bool {
+        guard container.status == .stopped else { return false }
+        let state = state ?? { await ContainerRestartState.shared.exitHandling(id: $0) }
+        switch await state(container.id) {
+        case .handled: return true
+        case .handling: return false
+        case .restartPending: throw ClientContainerError.renameRequiresStopped(id: container.id)
+        }
+    }
+
+    /// Renames with `rename`. Staged files and create options move first, while the container
+    /// is untouched: a move that fails then fails the rename with nothing changed, where moving
+    /// them last would leave a renamed container without them. They move back if the rename
+    /// fails, and the new name takes no create meanwhile. What socktainer keeps by native id
+    /// follows a rename that succeeded (`NativeIdStores`). `move`, if given, moves both ways.
+    static func renaming(
+        from oldId: String, to newId: String, hexId: String? = nil,
+        move: ((String, String) async throws -> Void)? = nil,
+        _ rename: () async throws -> Void
+    ) async throws {
+        let store = PreStartInjectionStore.shared
+        let forward = move ?? { try await store.move(from: $0, to: $1) }
+        let back = move ?? { try await store.moveBack(from: $0, to: $1) }
+        try await forward(oldId, newId)
+        do {
+            try await rename()
+        } catch {
+            try? await back(newId, oldId)
+            throw error
+        }
+        await store.release(name: newId)
+        await NativeIdStores.rename(from: oldId, to: newId, hexId: hexId)
+    }
+
+    /// container's rename errors as `ClientContainerError`.
+    static func renameError(_ error: any Error, oldId: String, newId: String) -> any Error {
+        guard let error = error as? ContainerizationError else { return error }
+        switch error.code {
+        case .notFound: return ClientContainerError.notFound(id: oldId)
+        case .exists: return ClientContainerError.nameConflict(newId)
+        case .invalidState: return ClientContainerError.renameRequiresStopped(id: oldId)
+        case .invalidArgument: return ClientContainerError.conflict(id: oldId, reason: error.message)
+        default: return error
         }
     }
 
@@ -1353,8 +1521,9 @@ struct ClientContainerService: ClientContainerProtocol {
             throw ClientContainerError.notFound(id: id)
         }
         // Poll by the native ID; the request reference may have been a hex ID
-        // or a truncated prefix of one.
-        let id = container.id
+        // or a truncated prefix of one. Followed by its Docker id: a rename changes it.
+        let hexId = DockerContainerID.hexId(for: container)
+        var id = container.id
         let store = ContainerExitCodeStore.shared
         let baseline = await store.waitBaseline(id: id, nextExit: condition == .nextExit)
 
@@ -1377,7 +1546,7 @@ struct ClientContainerService: ClientContainerProtocol {
             // the recorder), so also stop once it's gone, then grace-poll the
             // store below. `next-exit` skips a code an earlier run left.
             while await store.get(id: id, since: baseline) == nil {
-                if try await !isListed(id) {
+                guard let listed = try await listedId(id, hexId: hexId) else {
                     var graceTries = 0
                     while await store.get(id: id, since: baseline) == nil && graceTries < 30 {
                         try await Task.sleep(nanoseconds: 100_000_000)  // 100ms
@@ -1385,13 +1554,15 @@ struct ClientContainerService: ClientContainerProtocol {
                     }
                     break
                 }
+                id = listed
                 try await Task.sleep(nanoseconds: 100_000_000)  // 100ms
             }
 
             // `removed` must block until the container is actually gone, not just
             // exited — otherwise the requested condition was never satisfied.
             if condition == .removed {
-                while try await isListed(id) {
+                while let listed = try await listedId(id, hexId: hexId) {
+                    id = listed
                     try await Task.sleep(nanoseconds: 200_000_000)  // 200ms
                 }
             }
@@ -1401,14 +1572,28 @@ struct ClientContainerService: ClientContainerProtocol {
         return RESTContainerWait(statusCode: Int64(code))
     }
 
-    /// Whether `id` is listed, or only missing while `replace` creates it again.
-    private func isListed(_ id: String) async throws -> Bool {
+    /// The native id of the container with Docker id `hexId`, last known as `id`, while it is
+    /// listed or only missing while `replace` creates it again; nil once it is gone.
+    private func listedId(_ id: String, hexId: String) async throws -> String? {
         let before = await RebuildingContainers.shared.state(of: id)
-        if before.rebuilding { return true }
-        if try await containerClient.withClient({ try await $0.list() }).contains(where: { $0.id == id }) { return true }
+        if before.rebuilding { return id }
+        // By its name first: Docker ids are derived, and a list derives every container's.
+        do {
+            let named = try await containerClient.withClient { try await $0.get(id: id) }
+            if DockerContainerID.hexId(for: named) == hexId { return id }
+        } catch let error as ContainerizationError where error.code == .notFound {}
+        let listed = try await containerClient.withClient({ try await $0.list() })
+        if let current = Self.current(id, hexId: hexId, in: listed) { return current }
         // A rebuild may have begun, deleted it and ended around the list.
         let after = await RebuildingContainers.shared.state(of: id)
-        return after.rebuilding || after.generation != before.generation
+        return after.rebuilding || after.generation != before.generation ? id : nil
+    }
+
+    /// The native id of the container with Docker id `hexId` in `listed`: `id`, or its new
+    /// name after a rename. A new container under the old name is not it.
+    static func current(_ id: String, hexId: String, in listed: [ContainerSnapshot]) -> String? {
+        listed.first { $0.id == id && DockerContainerID.hexId(for: $0) == hexId }?.id
+            ?? listed.first { DockerContainerID.hexId(for: $0) == hexId }?.id
     }
 
     /// The containers `prune(filters:)` deletes from `allContainers`, DNS sidecars already removed.

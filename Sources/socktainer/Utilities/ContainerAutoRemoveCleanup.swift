@@ -34,9 +34,11 @@ enum ContainerAutoRemoveCleanup {
         maxPollInterval: Duration = .seconds(60),
         leftAfter: Int = 5
     ) async {
+        // A rename while it is kept for its guests gives it another native id.
+        let current: @Sendable () -> String = { NativeIdStores.nativeId(nativeId, hexId: hexId) }
         let cleanUp = { (nameReused: Bool, namesDropped: Bool) in
             await Self.cleanUp(
-                hexId: hexId, nativeId: nativeId, fallbackImage: fallbackImage, fallbackLabels: fallbackLabels,
+                hexId: hexId, nativeId: current(), fallbackImage: fallbackImage, fallbackLabels: fallbackLabels,
                 dnsServer: dnsServer, broadcaster: broadcaster, removeVolumes: removeVolumes, nameReused: nameReused,
                 namesDropped: namesDropped)
         }
@@ -64,7 +66,7 @@ enum ContainerAutoRemoveCleanup {
             // Its guests may stay stopped for good: polled less often while nothing changes.
             var interval = pollInterval
             while true {
-                let probed = await state(nativeId, hexId)
+                let probed = await state(current(), hexId)
                 if case .present(stopped: true, guests: false) = probed, kept {
                     leftSamples += 1
                 } else {
@@ -85,7 +87,7 @@ enum ContainerAutoRemoveCleanup {
                 case .present(stopped: true, guests: false) where leftSamples >= leftAfter,
                     .present(stopped: false, guests: _) where stopped || runningSamples >= leftAfter:
                     // Left in place, or started again: give the mark back for a DELETE or its next exit.
-                    return await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: nativeId)
+                    return await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: current())
                 case .present(stopped: let isStopped, guests: true):
                     kept = true
                     stopped = stopped || isStopped

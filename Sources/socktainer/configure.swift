@@ -213,6 +213,7 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil) async throws {
     app.storage[AppleContainerAppSupportUrlKey.self] = appleContainerAppSupportUrl
     let healthCheckManager = HealthCheckManager(broadcaster: broadcaster)
     app.storage[HealthCheckManagerKey.self] = healthCheckManager
+    NativeIdStores.register(healthCheckManager)
 
     // Initialize inter-container DNS infrastructure (socktainer-dns mode only).
     // `apple-dns` mode resolves through apple/container: no server is constructed

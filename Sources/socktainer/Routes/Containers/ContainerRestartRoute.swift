@@ -25,9 +25,9 @@ extension ContainerRestartRoute {
             let timeout = query.t
 
             // Failed-start handling needs the snapshot, so a failed lookup fails the restart.
-            let found: ContainerSnapshot?
+            let held: (container: ContainerSnapshot, key: String)?
             do {
-                found = try await client.getContainer(id: id)
+                held = try await client.getContainerHeld(id: id)
             } catch ClientContainerError.notFound {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             } catch ClientContainerError.ambiguousId(let reference, let matches) {
@@ -37,9 +37,10 @@ extension ContainerRestartRoute {
                 throw Abort(.internalServerError, reason: "Failed to restart container: \(error)")
             }
 
-            guard let snapshot = found else {
+            guard let (snapshot, heldKey) = held else {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             }
+            defer { RenameExclusion.shared.release(heldKey) }
             // The canonical 64-char Docker id, for events too: clients correlate them by it.
             let hexId = DockerContainerID.hexId(for: snapshot)
 

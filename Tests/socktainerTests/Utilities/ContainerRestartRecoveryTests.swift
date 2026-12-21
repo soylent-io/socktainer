@@ -309,6 +309,23 @@ struct ContainerRestartRecoveryTests {
         await cleanUpRecovery(snapshot)
     }
 
+    @Test("A container renamed since recovery listed it is started")
+    func startsRenamed() async throws {
+        var listed = try recoverySnapshot(policy: "always")
+        listed.configuration.labels[DockerContainerID.idSeedLabel] = listed.id
+        var renamed = listed
+        renamed.configuration.id = "\(listed.id)-2"
+        let id = DockerContainerID.hexId(for: renamed)
+        #expect(id == DockerContainerID.hexId(for: listed))
+        let store = RestartPolicyOverrideStore()
+        try await store.recordStarted(id: id)
+        // Each name has a generation of its own.
+        await ContainerRestartState.shared.reset(id: renamed.id)
+        let report = await recover(client: RecoveryClient(snapshot: renamed, listedSnapshot: listed, store: store), store: store)
+        #expect(report.started == [id])
+        await cleanUpRecovery(renamed)
+    }
+
     @Test("Recovery leaves a running container to the start that launched or adopted it")
     func leavesTrackedRun() async throws {
         let snapshot = try recoverySnapshot(policy: "always", status: .running)

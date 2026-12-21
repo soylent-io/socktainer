@@ -1,4 +1,5 @@
 import ContainerResource
+import ContainerizationError
 import Foundation
 import Logging
 
@@ -51,6 +52,8 @@ actor PreStartInjectionStore {
     private var autoRemove: [String: Bool] = [:]
     /// Options of the creates still in flight, by name, oldest first.
     private var claims: [String: [CreateClaim]] = [:]
+    /// Names a rename is moving to (`move`): no create takes them until it is done.
+    private var reserved: Set<String> = []
     private var autoRemoveURL: URL?
     private var logger = Logger(label: "PreStartInjectionStore")
     /// Docker ids of the containers whose recorded `autoRemove` a failed start or an exit
@@ -79,6 +82,9 @@ actor PreStartInjectionStore {
     /// already taken above all, must not take away the options of the container
     /// holding that name.
     func claimCreateOptions(containerId: String, autoRemove remove: Bool) throws -> CreateClaim {
+        guard !reserved.contains(containerId) else {
+            throw ContainerizationError(.exists, message: "container already exists: \(containerId)")
+        }
         let claim = CreateClaim(containerId: containerId, autoRemove: remove)
         claims[containerId, default: []].append(claim)
         do {
@@ -220,8 +226,26 @@ actor PreStartInjectionStore {
 
     /// Carry staged files and create options over to a new name, all or nothing:
     /// on a throw, both are still under the old name. A record left under the new
-    /// name by a container gone since is replaced, so moving back undoes a move.
+    /// name by a container gone since is replaced; one a create in flight claims is not.
+    /// The new name takes no create until `release(name:)` or `moveBack`.
     func move(from oldId: String, to newId: String) throws {
+        guard claims[newId] == nil, !reserved.contains(newId) else { throw ClientContainerError.nameConflict(newId) }
+        try moveRecords(from: oldId, to: newId)
+        reserved.insert(newId)
+    }
+
+    /// Undoes `move(from: newId, to: oldId)`.
+    func moveBack(from newId: String, to oldId: String) throws {
+        defer { reserved.remove(newId) }
+        try moveRecords(from: newId, to: oldId)
+    }
+
+    /// The rename to `name` is done.
+    func release(name: String) {
+        reserved.remove(name)
+    }
+
+    private func moveRecords(from oldId: String, to newId: String) throws {
         let previous = autoRemove
         autoRemove[newId] = autoRemove.removeValue(forKey: oldId)
         do {
@@ -233,6 +257,19 @@ actor PreStartInjectionStore {
             autoRemove = previous
             try? persistCreateOptions()
             throw error
+        }
+    }
+
+    /// `mounts` with those of `oldId`'s staged files reading from where `move(from:to:)` puts them.
+    func mounts(_ mounts: [Filesystem], movedFrom oldId: String, to newId: String) throws -> [Filesystem] {
+        guard let newRoot = containerRoot(newId) else { return mounts }
+        let moved = Dictionary(
+            try pending(containerId: oldId).map { ($0.hostPath, stagedFileURL(root: newRoot, guestPath: $0.guestPath).path) },
+            uniquingKeysWith: { first, _ in first })
+        return mounts.map { mount in
+            var mount = mount
+            mount.source = moved[mount.source] ?? mount.source
+            return mount
         }
     }
 

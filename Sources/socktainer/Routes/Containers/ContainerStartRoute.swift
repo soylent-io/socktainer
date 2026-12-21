@@ -40,9 +40,9 @@ extension ContainerStartRoute {
 
             _ = try req.query.decode(ContainerStartQuery.self)
 
-            let preStartSnapshot: ContainerSnapshot?
+            let held: (container: ContainerSnapshot, key: String)?
             do {
-                preStartSnapshot = try await client.getContainer(id: id)
+                held = try await client.getContainerHeld(id: id)
             } catch ClientContainerError.notFound {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             } catch ClientContainerError.ambiguousId(let reference, let matches) {
@@ -50,9 +50,10 @@ extension ContainerStartRoute {
                 throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matchList)")
             }
 
-            guard let container = preStartSnapshot else {
+            guard let (container, heldKey) = held else {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             }
+            defer { RenameExclusion.shared.release(heldKey) }
 
             // The canonical 64-char Docker ID the create event returned, for the cache and all
             // lifecycle events, however /start named the container.
@@ -91,7 +92,7 @@ extension ContainerStartRoute {
                 // network or the default kernel. Checked before an AutoRemove cleanup.
                 // container removes an --rm one itself when its process does not start (127, 126).
                 let missing = ContainerStartRoute.isNotFound(error) && ContainerStartRoute.startFailureExitCode(error) == ContainerStartRoute.unknownExitCode
-                let gone = missing ? await ContainerStartRoute.lookup(container.id, client: client) == .gone : false
+                let gone = missing ? await ContainerStartRoute.lookup(eventId, client: client) == .gone : false
                 await ContainerStartRoute.handleFailedStart(
                     container: container, codeGeneration: codeGeneration, client: client, req: req)
                 if gone { throw Abort(.notFound, reason: "No such container: \(id)") }
@@ -206,6 +207,7 @@ extension ContainerStartRoute {
         runEpoch: Int
     ) {
         Task.detached {
+            defer { Task { await ContainerRestartState.shared.endWatchingExit(id: nativeId) } }
             let startedAt = Date()
 
             // Await the authoritative exit code recorded by the start() background waiter
@@ -738,6 +740,8 @@ extension ContainerStartRoute {
         // this reservation, keeping the obligation on the observer that stays current.
         await DieEventOwnership.shared.reserveForStart(id: nativeId, epoch: runEpoch, generation: generation)
 
+        // Until the observer ends, a rename waits: it holds the native id.
+        await ContainerRestartState.shared.beginWatchingExit(id: nativeId)
         ContainerStartRoute.observeExit(
             nativeId: nativeId, eventId: eventId, image: image, name: name, labels: labels,
             broadcaster: broadcaster, dnsServer: dnsServer, healthManager: healthManager,
