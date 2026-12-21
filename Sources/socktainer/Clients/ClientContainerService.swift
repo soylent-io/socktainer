@@ -216,6 +216,8 @@ protocol ClientContainerProtocol: Sendable {
     func kill(id: String, signal: String?) async throws
     func pause(id: String) async throws
     func unpause(id: String) async throws
+    /// Sets a running container's memory limit, up to the memory it started with, until it stops.
+    func setMemory(id: String, bytes: UInt64) async throws
     func delete(id: String) async throws
     func rename(id: String, newName: String) async throws
     func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait
@@ -245,12 +247,22 @@ enum ClientContainerError: Error {
     case invalidName(String)
     case nameConflict(String)
     case renameRequiresUnstarted(id: String)
+    /// The runtime refuses the change in the container's current setup, e.g. while others share its VM.
+    case conflict(id: String, reason: String)
 
     /// The error a failed launch wraps, or `error` itself, and its exit-code generation.
     static func unwrappingFailedStart(_ error: any Error) -> (error: any Error, codeGeneration: Int?) {
         guard case ClientContainerError.startFailed(let underlying, _, let codeGeneration) = error else { return (error, nil) }
         return (underlying, codeGeneration)
     }
+}
+
+extension ClientContainerError {
+    var isConflict: Bool {
+        if case .conflict = self { return true }
+        return false
+    }
+
 }
 
 /// Runs a lifecycle operation behind a durable intent, so a failed runtime call
@@ -948,6 +960,32 @@ struct ClientContainerService: ClientContainerProtocol {
         }
     }
 
+    func setMemory(id: String, bytes: UInt64) async throws {
+        do {
+            try await containerClient.withClient { try await $0.setMemory(id: id, bytes: bytes) }
+        } catch let setMemoryFailure {
+            // The runtime's own state errors reach us as internalError, so read the state again.
+            let now: ContainerSnapshot?
+            do {
+                now = try await getContainer(id: id)
+            } catch {
+                throw setMemoryFailure  // the state is unknown too
+            }
+            throw Self.setMemoryError(setMemoryFailure, id: id, now: now)
+        }
+    }
+
+    /// Maps a setMemory failure: refused while containers share the VM (`--network container:`),
+    /// or by the container's state now: removed, paused or stopped meanwhile.
+    static func setMemoryError(_ error: any Error, id: String, now: ContainerSnapshot?) -> any Error {
+        guard let now else { return ClientContainerError.notFound(id: id) }
+        switch now.status {
+        case .running: return error
+        case .paused: return ClientContainerError.paused(id: id)
+        default: return ClientContainerError.notRunning(id: id)
+        }
+    }
+
     /// The runtime resumes a paused VM to signal it. moby resumes it for any signal unless
     /// the container has its own stop signal; then only for that one or SIGKILL, and it
     /// queues other signals in the frozen task. That last case is refused instead.
@@ -1017,6 +1055,7 @@ struct ClientContainerService: ClientContainerProtocol {
             },
             complete: {
                 await store.remove(id: hexId)
+                await MemoryLimitStore.shared.remove(id: hexId)
             }
         )
     }

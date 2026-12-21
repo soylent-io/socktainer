@@ -117,7 +117,10 @@ struct HostConfig: Content {
     let ConsoleSize: [Int]?
     let CgroupnsMode: String?
 
-    public init(restartPolicy: RestartPolicy? = nil, portBindings: [String: [PortBinding]]? = nil, autoRemove: Bool? = nil) {
+    public init(
+        restartPolicy: RestartPolicy? = nil, portBindings: [String: [PortBinding]]? = nil, memory: Int? = nil, networkMode: String? = nil,
+        autoRemove: Bool? = nil
+    ) {
         self.Binds = nil
         self.BlkioWeight = nil
         self.BlkioWeightDevice = nil
@@ -151,7 +154,7 @@ struct HostConfig: Content {
         self.Links = nil
         self.LogConfig = nil
         self.LxcConf = nil
-        self.Memory = nil
+        self.Memory = memory
         self.MemorySwap = nil
         self.MemoryReservation = nil
         self.KernelMemory = nil

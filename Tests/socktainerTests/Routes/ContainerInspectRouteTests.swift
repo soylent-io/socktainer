@@ -478,6 +478,19 @@ struct ContainerInspectRouteRestartPolicyTests {
         }
     }
 
+    @Test("HostConfig.Memory reports a docker update --memory limit only during the run it was set in")
+    func memoryLimitFollowsTheRun() async throws {
+        let nativeId = "inspect-memory-\(UUID().uuidString.prefix(8))"
+        let running = makeSnapshot(nativeId: nativeId, status: .running)
+        let hexId = DockerContainerID.hexId(for: running)
+        await MemoryLimitStore.shared.set(512 << 20, hexId: hexId, startedDate: running.startedDate)
+
+        #expect(try await inspect(running).HostConfig.Memory == 512 << 20)
+        let restarted = makeSnapshot(nativeId: nativeId, status: .running, startedDate: Date())
+        #expect(try await inspect(restarted).HostConfig.Memory == nil)
+        await MemoryLimitStore.shared.remove(id: hexId)
+    }
+
     @Test("RestartCount reflects ContainerRestartState's tracked attempt count")
     func restartCountReflectsAttempts() async throws {
         let nativeId = "inspect-restart-count-ctr"
@@ -592,9 +605,9 @@ struct ContainerInspectRouteRestartPolicyTests {
 
     /// Docker reports an unset timestamp as Go's zero time; Go clients (e.g. the .NET Aspire
     /// orchestrator DCP) decode these fields into `time.Time` and fail on an empty string.
-    private func inspectState(_ snapshot: ContainerSnapshot) async throws -> socktainer.ContainerState {
+    private func inspect(_ snapshot: ContainerSnapshot) async throws -> RESTContainerInspect {
         let mock = InspectMock(snapshot: snapshot)
-        var state: socktainer.ContainerState?
+        var inspect: RESTContainerInspect?
         try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)
             app.setRegexRouter(regexRouter)
@@ -603,15 +616,15 @@ struct ContainerInspectRouteRestartPolicyTests {
 
             try await app.testing().test(.GET, "/v1.51/containers/\(snapshot.id)/json") { res async throws in
                 #expect(res.status == .ok)
-                state = try res.content.decode(RESTContainerInspect.self).State
+                inspect = try res.content.decode(RESTContainerInspect.self)
             }
         }
-        return try #require(state)
+        return try #require(inspect)
     }
 
     @Test("A never-started container reports Docker's zero time for StartedAt and FinishedAt")
     func neverStartedReportsZeroTimes() async throws {
-        let state = try await inspectState(makeSnapshot(nativeId: "inspect-zero-time-created", startedDate: nil))
+        let state = try await inspect(makeSnapshot(nativeId: "inspect-zero-time-created", startedDate: nil)).State
         #expect(state.StartedAt == "0001-01-01T00:00:00Z")
         #expect(state.FinishedAt == "0001-01-01T00:00:00Z")
     }
@@ -619,8 +632,9 @@ struct ContainerInspectRouteRestartPolicyTests {
     @Test("A running container reports its start time and Docker's zero time for FinishedAt")
     func runningReportsZeroFinishedAt() async throws {
         let startedDate = Date(timeIntervalSince1970: 1_700_000_000)
-        let state = try await inspectState(
-            makeSnapshot(nativeId: "inspect-zero-time-running", status: .running, startedDate: startedDate))
+        let state = try await inspect(
+            makeSnapshot(nativeId: "inspect-zero-time-running", status: .running, startedDate: startedDate)
+        ).State
         #expect(state.StartedAt == AppleContainerTimestampResolver.iso8601Timestamp(startedDate))
         #expect(state.FinishedAt == "0001-01-01T00:00:00Z")
     }
@@ -628,7 +642,7 @@ struct ContainerInspectRouteRestartPolicyTests {
     @Test("A stopped container reports its start time and Docker's zero time for the unknown FinishedAt")
     func stoppedReportsZeroFinishedAt() async throws {
         let startedDate = Date(timeIntervalSince1970: 1_700_000_000)
-        let state = try await inspectState(makeSnapshot(nativeId: "inspect-zero-time-stopped", startedDate: startedDate))
+        let state = try await inspect(makeSnapshot(nativeId: "inspect-zero-time-stopped", startedDate: startedDate)).State
         #expect(state.StartedAt == AppleContainerTimestampResolver.iso8601Timestamp(startedDate))
         #expect(state.FinishedAt == "0001-01-01T00:00:00Z")
     }

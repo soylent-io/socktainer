@@ -96,6 +96,7 @@ extension ClientContainerProtocol {
     func rename(id: String, newName: String) async throws {}
     func pause(id: String) async throws {}
     func unpause(id: String) async throws {}
+    func setMemory(id: String, bytes: UInt64) async throws {}
 
     // `start` and `restart` of a mock launch a run each time.
     func startRun(id: String, hexId: String, reason: ContainerStartReason) async throws -> ContainerStartOutcome {
