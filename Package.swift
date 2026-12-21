@@ -26,14 +26,14 @@ let package = Package(
         .macOS(.v15)
     ],
     dependencies: [
-        .package(url: "https://github.com/apple/container.git", exact: "1.8.0"),
-        .package(url: "https://github.com/apple/containerization.git", exact: "0.60.1"),
+        .package(url: "https://github.com/soylent-io/container.git", exact: "1.8.0-multiarch.14"),
+        .package(url: "https://github.com/soylent-io/containerization.git", exact: "0.60.1-multiarch.14"),
         .package(url: "https://github.com/vapor/vapor.git", from: "4.121.3"),
         .package(url: "https://github.com/apple/swift-log.git", from: "1.11.0"),
         .package(url: "https://github.com/apple/swift-argument-parser", from: "1.7.1"),
         .package(url: "https://github.com/mw99/DataCompression.git", from: "3.9.0"),
         .package(url: "https://github.com/facebook/zstd.git", exact: "1.5.7"),
-        .package(url: "https://github.com/socktainer/dns-forwarder.git", exact: "0.2.0"),
+        .package(url: "https://github.com/soylent-io/dns-forwarder.git", exact: "0.2.0-multiarch.1"),
     ],
     targets: [
         .executableTarget(

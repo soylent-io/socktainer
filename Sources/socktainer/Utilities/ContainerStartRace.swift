@@ -3,9 +3,9 @@ import ContainerResource
 import Foundation
 
 extension RuntimeStatus {
-    /// Running, or still stopping: moby's container is running until its process exits, and a
-    /// start of it does nothing. Apple refuses one: "expected to be in booted state, got: stopping".
-    var isActive: Bool { self == .running || self == .stopping }
+    /// Running or paused (`isActive`), or still stopping: moby's container is running until its process
+    /// exits, and a start of it does nothing. Apple refuses one: "expected to be in booted state, got: stopping".
+    var isActiveOrStopping: Bool { isActive || self == .stopping }
 }
 
 /// Whether `error` is Apple's refusal of a bootstrap or start that another request already

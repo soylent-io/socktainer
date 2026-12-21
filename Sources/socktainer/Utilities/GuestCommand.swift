@@ -123,14 +123,14 @@ enum GuestCommand {
         }
 
         // The write ends are the launch's once it succeeds, and stay with one that never
-        // returns: nothing here closes them while it may use them.
+        // returns: nothing here closes them while it may use them. A failed launch leaves
+        // them ours, and `handOff` closes them; the drains close the read ends.
         let process: any ClientProcess
         do {
-            process = try await launch(pipes.stdioArray)
+            process = try await pipes.handOff(onFailure: .passedEnds) { stdio in try await launch(stdio) }
         } catch {
             stdoutDrain.cancel()
             stderrDrain.cancel()
-            closeWriteEnds(pipes)
             throw Failure.launch(error)
         }
         guard outcome.attach(process) else {

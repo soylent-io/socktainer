@@ -686,7 +686,7 @@ struct ClientContainerService: ClientContainerProtocol {
                     // Before the lookup: a stop that ended since shows in it.
                     let stopping = await gate.isStopping(id: id)
                     let container = try await steps.lookupForStart(id: id)
-                    guard container.status.isActive else {
+                    guard container.status.isActiveOrStopping else {
                         if let outcome = try await launchStopped(id: id, hexId: hexId, reason: reason, steps: steps) { return outcome }
                         foundStopped = true
                         continue
@@ -732,7 +732,7 @@ struct ClientContainerService: ClientContainerProtocol {
         return try await withStartSlot(found, admission: steps.admission) {
             // It may have been removed, started, or its name reused, during these waits.
             let container = try await steps.lookupForStart(id: id)
-            guard !container.status.isActive else { return nil }
+            guard !container.status.isActiveOrStopping else { return nil }
             guard let attempts = await ContainerRestartState.shared.beginLaunch(id: id, reason: reason) else {
                 return .superseded
             }
@@ -756,7 +756,7 @@ struct ClientContainerService: ClientContainerProtocol {
             return try await withStartSlot(found, admission: steps.admission) {
                 // It may have been removed, or its name reused, during these waits.
                 let container = try await steps.lookupForStart(id: id)
-                let wasRunning = container.status.isActive
+                let wasRunning = container.status.isActiveOrStopping
                 if wasRunning {
                     // The stopped run's observer must not act on its exit, but goes on if the stop fails.
                     await ContainerRestartState.shared.suspendRun(id: id)
@@ -851,15 +851,13 @@ struct ClientContainerService: ClientContainerProtocol {
         let attached = await PendingAttachStart.shared.claim(containerId: containerId)
 
         var booted: (any ClientProcess)?
-        var handedOver = false
         do {
             let container = looksUpAgain ? try await steps.lookupForStart(id: containerId) : container
             try await steps.prepare(container)
             try? await RestartPolicyOverrideStore.shared.recordStartIntent(id: hexId)
-            // `bootstrap` closes the ends it is given before anything can fail in it; closing
-            // them again could close a reused fd.
-            handedOver = true
-            let process = try await steps.bootstrap(attached?.stdioArray ?? [nil, nil, nil])
+            let process = try await (attached ?? StdioPipes(stdin: nil, stdout: nil, stderr: nil)).handOff { stdio in
+                try await steps.bootstrap(stdio)
+            }
             booted = process
             await VolumeImageGate.shared.bootedWithoutProcess(hexId: hexId)
             try await steps.beforeStart(containerId)
@@ -870,7 +868,8 @@ struct ClientContainerService: ClientContainerProtocol {
             var runs = isBenignStartRace(error)
             if !runs { runs = await steps.runsAfterFailure(id: containerId) }
             if !runs || booted == nil, let attached {
-                if handedOver { attached.closeAfterHandoff() } else { attached.closeAll() }
+                // `handOff` closed them all if `bootstrap` failed; closing them again does nothing.
+                if booted == nil { attached.closeAll() } else { attached.closeAfterHandoff() }
                 await PendingAttachStart.shared.finish(containerId: containerId, result: .failure(error))
             }
             guard runs else {
@@ -941,7 +940,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 record: {
                     // Mark before the runtime call: a stop that throws because the VM
                     // already died on its own still suppresses auto-restart for that exit.
-                    try? await RestartPolicyOverrideStore.shared.recordStopIntent(id: hexId, hasStarted: container.status.isActive)
+                    try? await RestartPolicyOverrideStore.shared.recordStopIntent(id: hexId, hasStarted: container.status.isActiveOrStopping)
                     await ContainerRestartState.shared.markExplicitlyStopped(id: container.id)
                 },
                 operation: operation,
