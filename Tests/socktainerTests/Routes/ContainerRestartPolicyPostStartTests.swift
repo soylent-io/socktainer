@@ -439,9 +439,14 @@ struct ContainerRestartPolicyPostStartTests {
     func restartArmsWithoutLookup() async throws {
         let nativeId = "restart-arms-without-lookup-ctr"
         let snapshot = try makeSnapshot(nativeId: nativeId, ip: "192.168.65.97", network: "myapp_default", restartPolicyName: "no")
-        let restarted = OneShot()
+        // The route looks it up twice before the restart.
+        let lookups = CallCounter()
         let mock = StaticSnapshotClientMock(
-            snapshot: snapshot, onGet: { if await restarted.fired { throw MockStartFailure() } else { await restarted.fire() } })
+            snapshot: snapshot,
+            onGet: {
+                await lookups.increment()
+                if await lookups.value > 2 { throw MockStartFailure() }
+            })
         let broadcaster = EventBroadcaster()
         try await withApp(configure: { _ in }) { app in
             let regexRouter = app.regexRouter(with: app.logger)
@@ -572,11 +577,6 @@ private func makeSnapshot(nativeId: String, ip: String, network: String, restart
 
 private struct MockStartFailure: Error {}
 
-private actor OneShot {
-    private(set) var fired = false
-    func fire() { fired = true }
-}
-
 private actor RestartMock: ClientContainerProtocol {
     private var snapshot: ContainerSnapshot
     private var startCalls = 0
@@ -610,7 +610,9 @@ private actor RestartMock: ClientContainerProtocol {
     func setFailStarts(_ fail: Bool) { failStarts = fail }
 
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [snapshot] }
-    func getContainer(id: String) async throws -> ContainerSnapshot? { snapshot }
+    func getContainer(id: String) async throws -> ContainerSnapshot? {
+        id == snapshot.id || id == DockerContainerID.hexId(for: snapshot) ? snapshot : nil
+    }
     nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
     func start(id: String, detachKeys: String?) async throws {
         startCalls += 1

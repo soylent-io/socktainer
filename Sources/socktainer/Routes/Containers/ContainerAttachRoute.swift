@@ -155,6 +155,7 @@ extension ContainerAttachRoute {
                 // eliminates the race condition for fast-exiting containers (#220).
                 return try await attachStoppedOutputOnly(
                     req: req,
+                    client: client,
                     hexId: id,
                     container: container,
                     query: query,
@@ -296,7 +297,15 @@ extension ContainerAttachRoute {
 
     /// Parks `pipes` for the container's next start, or fails when another client is already
     /// attached and waiting for it: a container gets one set of stdio when it boots.
-    static func parkForStart(container: ContainerSnapshot, pipes: StdioPipes) async throws -> UUID {
+    static func parkForStart(container: ContainerSnapshot, client: ClientContainerProtocol, pipes: StdioPipes) async throws -> UUID {
+        let hexId = DockerContainerID.hexId(for: container)
+        await RenameExclusion.shared.hold(hexId)
+        defer { RenameExclusion.shared.release(hexId) }
+        // Parked, it is not renamed; before that, it may have been.
+        guard let current = try? await client.getContainer(id: container.id), DockerContainerID.hexId(for: current) == hexId else {
+            pipes.closeAll()
+            throw Abort(.conflict, reason: "Container \(container.id) was renamed or removed meanwhile, try again")
+        }
         guard let token = await PendingAttachStart.shared.park(containerId: container.id, pipes: pipes) else {
             pipes.closeAll()
             throw Abort(.conflict, reason: "Container \(container.id) already has a client attached and waiting for it to start")
@@ -327,6 +336,7 @@ extension ContainerAttachRoute {
     // Uses pipes instead of log-file polling to eliminate the race for fast-exiting containers.
     private static func attachStoppedOutputOnly(
         req: Request,
+        client: ClientContainerProtocol,
         hexId: String,
         container: ContainerSnapshot,
         query: ContainerAttachQuery,
@@ -357,7 +367,7 @@ extension ContainerAttachRoute {
 
         // Docker holds the stream open until the container is started; `POST /start` boots it
         // with these pipes (PendingAttachStart).
-        let token = try await parkForStart(container: container, pipes: pipes)
+        let token = try await parkForStart(container: container, client: client, pipes: pipes)
 
         await broadcastAttach(
             container: container,
@@ -506,7 +516,7 @@ extension ContainerAttachRoute {
 
         // Docker holds the stream open until the container is started; `POST /start` boots it
         // with these pipes (PendingAttachStart).
-        let token = try await parkForStart(container: container, pipes: pipes)
+        let token = try await parkForStart(container: container, client: client, pipes: pipes)
 
         let broadcaster = req.application.storage[EventBroadcasterKey.self]
         await broadcastAttach(

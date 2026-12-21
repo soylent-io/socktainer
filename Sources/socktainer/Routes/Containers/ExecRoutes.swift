@@ -10,7 +10,7 @@ actor ExecManager {
     static let shared = ExecManager()
 
     struct ExecConfig {
-        /// The container's native ID, resolved at create time whatever reference the client used.
+        /// The container's native ID, resolved at create time whatever reference the client used. A rename changes it.
         let containerId: String
         let cmd: [String]
         let attachStdin: Bool
@@ -417,6 +417,13 @@ struct ExecRoute: RouteCollection {
         }
     }
 
+    /// The exec's container, under its current name if it was renamed since; not one that took its name.
+    private static func container(of config: ExecManager.ExecConfig, client: ClientContainerProtocol) async throws -> ContainerSnapshot? {
+        guard let hexId = config.containerHexId else { return try await client.getContainer(id: config.containerId) }
+        let container = try await client.getContainer(hexId: hexId, nativeId: config.containerId)
+        return container.flatMap { DockerContainerID.hexId(for: $0) == hexId ? $0 : nil }
+    }
+
     static func startExec(client: ClientContainerProtocol) -> @Sendable (Request) async throws -> Response {
         { req in
             guard let execId = req.parameters.get("id") else {
@@ -427,17 +434,10 @@ struct ExecRoute: RouteCollection {
                 throw Abort(.notFound, reason: "Exec process not found")
             }
 
-            guard let container = try await client.getContainer(id: config.containerId) else {
+            guard let container = try await ExecRoute.container(of: config, client: client) else {
                 // Docker phrasing ("No such container: <id>") is load-bearing — see the
                 // matching comment in ContainerInspectRoute.
-                throw Abort(.notFound, reason: "No such container: \(config.containerId)")
-            }
-
-            // A replacement container can reuse the stored name; reject it before enforcing running or marking started.
-            if let expectedHexId = config.containerHexId,
-                DockerContainerID.hexId(for: container) != expectedHexId
-            {
-                throw Abort(.notFound, reason: "No such container: \(expectedHexId)")
+                throw Abort(.notFound, reason: "No such container: \(config.containerHexId ?? config.containerId)")
             }
 
             try ExecRoute.requireRunning(container, client: client)

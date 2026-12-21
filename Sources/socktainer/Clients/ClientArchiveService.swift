@@ -1781,3 +1781,10 @@ final class GuestFlushBreaker: @unchecked Sendable {
         }
     }
 }
+
+extension GuestFlushBreaker: NativeIdKeyed {
+    /// A renamed container is stopped: a trip of its guest is over.
+    func renameNativeId(from oldId: String, to newId: String) {
+        lock.withLock { trips[oldId] = nil }
+    }
+}
