@@ -1,0 +1,10 @@
+# build from a Dockerfile, depends_on, environment, a one-shot service.
+services:
+  app:
+    build: .
+    environment:
+      GREETING: hello
+  check:
+    image: alpine:3.20
+    depends_on: [app]
+    command: ["sh", "-c", "for i in $$(seq 30); do wget -qO- http://app:8000/ && exit 0; sleep 1; done; exit 1"]
