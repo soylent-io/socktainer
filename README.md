@@ -29,6 +29,7 @@
       - [Stable Release](#stable-release)
       - [Pre Release](#pre-release)
     - [GitHub Releases](#github-releases)
+    - [Intel Macs (soylent-io fork)](#intel-macs-soylent-io-fork)
   - [Usage 🚀](#usage-🚀)
     - [Volume sync mode](#volume-sync-mode)
     - [VM memory](#vm-memory)
@@ -161,7 +162,7 @@ DOCKER_HOST=unix://$HOME/.socktainer/container.sock docker images
 - Provides **Docker REST API compatibility** 🔄 (partial)
 - Listens on a Unix domain socket `$HOME/.socktainer/container.sock` and auto-registers a `socktainer` Docker context
 - Supports container lifecycle operations: inspect, stop, remove 🛠️
-- Supports image listing, pulling, deletion, logs, health checks, container stats. Exec without interactive mode 📄
+- Supports image listing, pulling, deletion, logs, health checks, container stats, exec (interactive too) 📄
 - `docker stats` reports memory against the Apple Container VM limit (configurable via `--memory`, default 1 GiB per container), not the host RAM
 - Broadcasts container events for client liveness monitoring 📡
 
@@ -170,7 +171,8 @@ DOCKER_HOST=unix://$HOME/.socktainer/container.sock docker images
 ## Requirements 📋
 
 - **macOS 26 (Tahoe) on Apple Silicon (arm64)** Apple’s container APIs only work on arm64 Macs 🍏💻
-- **Apple Container 1.8.0**
+  (Intel Macs: see [the soylent-io fork](#intel-macs-soylent-io-fork))
+- **Apple Container 1.7.1**
 
 ---
 
@@ -200,6 +202,28 @@ brew install socktainer --HEAD
 ### GitHub Releases
 
 Download from socktainer [releases](https://github.com/socktainer/socktainer/releases) page the zip or binary. Ensure the binary has execute permissions (`+x`) before running it.
+
+### Intel Macs (soylent-io fork)
+
+The [soylent-io fork](https://github.com/soylent-io/socktainer) runs on Intel and Apple silicon
+with the [container fork](https://github.com/soylent-io/container). Homebrew builds both from
+source and runs socktainer as a launchd service:
+
+```shell
+brew trust --formula soylent-io/tap/container soylent-io/tap/socktainer
+brew install soylent-io/tap/socktainer
+brew services start socktainer
+docker context use socktainer
+```
+
+The service listens on `~/.socktainer/container.sock` and logs to `$(brew --prefix)/var/log/socktainer.log`.
+It conflicts with homebrew-core's `container` and `socktainer`.
+
+[Fork releases](https://github.com/soylent-io/socktainer/releases) carry a universal zip, an
+installer (to `/opt/socktainer/bin`) and `SHA256SUMS`. Install the
+[container fork release](https://github.com/soylent-io/container/releases) that `Package.resolved`
+pins first. The assets are signed ad hoc, not notarized: clear the quarantine flag
+(`xattr -d com.apple.quarantine <file>`) or install with `sudo installer -pkg <file> -target /`.
 
 ---
 
@@ -327,9 +351,17 @@ precedence over gateway auto-detection. An invalid `--dns-upstream` value stops 
 invalid `SOCKTAINER_DNS_UPSTREAM` value is ignored with a warning. If you run socktainer as a
 Homebrew service, the service does not read your shell environment, so set the variable in the
 service's environment or run `socktainer` manually.
+
+### docker build (buildx)
+
+Docker CLI 23 and later build with buildx. socktainer serves BuildKit's API (`/grpc`,
+`/session`) from the BuildKit in Apple container's builder VM, the one `container build` uses,
+so buildx picks its `docker` driver and `docker build -t x .` leaves `x` in the image store.
+`--load`, `--push`, `-o type=local|tar|oci,dest=…` and the cache flags work as with Docker
+Engine. If the builder VM cannot start, the build fails with a hint; fall back to
 `DOCKER_BUILDKIT=0 docker build`, socktainer's `/build` through `container build`. `--add-host x:host-gateway`
-points at the builder VM's network gateway. Not supported: `RUN` steps of a foreign
-architecture (the builder VM has no emulation).
+points at the builder VM's network gateway. `RUN` steps of a
+foreign architecture run under QEMU on Intel; on Apple silicon, amd64 ones run under Rosetta.
 
 ### Volume compatibility — Postgres
 
@@ -427,7 +459,7 @@ We welcome contributions!
 
 When passing I/O to `ContainerClient.createProcess(stdio:)` or `ContainerClient.bootstrap(id:stdio:)`, **do not use Foundation's `Pipe()`**. Use `StdioPipes` from `Sources/socktainer/Utilities/DockerConnectionUtility.swift` instead.
 
-**Background**: on Unix, every open file/socket/pipe is identified by a small integer called a *file descriptor* (fd). Apple's APIs dup the fds you pass into the container and then **immediately close your originals**. Foundation's `Pipe` doesn't know this happened — when it's eventually garbage-collected, it tries to `close()` the same fd number again. By then, that number may have been recycled for a NIO HTTP socket, so the double-close silently kills an active connection, corrupting the event loop and causing hard-to-reproduce crashes under concurrent load (issue [#107](https://github.com/socktainer/socktainer/issues/107)).
+**Background**: on Unix, every open file/socket/pipe is identified by a small integer called a *file descriptor* (fd). A successful call **closes the fds you passed**; a failed one leaves them open and yours. Foundation's `Pipe` doesn't know this happened — when it's eventually garbage-collected, it tries to `close()` the same fd number again. By then, that number may have been recycled for a NIO HTTP socket, so the double-close silently kills an active connection, corrupting the event loop and causing hard-to-reproduce crashes under concurrent load (issue [#107](https://github.com/socktainer/socktainer/issues/107)).
 
 `StdioPipes` centralises allocation, EMFILE validation, and cleanup:
 
@@ -435,25 +467,22 @@ When passing I/O to `ContainerClient.createProcess(stdio:)` or `ContainerClient.
 guard let pipes = StdioPipes.make([.stdin, .stdout, .stderr]) else { // or make(.all)
     throw Abort(.internalServerError, reason: "Failed to create I/O pipes")
 }
-let process: ClientProcess
-do {
-    process = try await ContainerClient().createProcess(..., stdio: pipes.stdioArray)
-} catch {
-    pipes.closeAll()          // Apple never received the fds — close all 6
-    throw error
+let process = try await pipes.handOff { stdio in // closes all 6 if the call throws
+    try await ContainerClient().createProcess(..., stdio: stdio)
 }
 do {
     try await process.start()
 } catch {
-    pipes.closeAfterHandoff() // Apple owns stdin.read, stdout.write, stderr.write
+    pipes.closeAfterHandoff() // closes stdin.write, stdout.read, stderr.read
     throw error
 }
 // Use pipes.stdout?.read, pipes.stderr?.read, pipes.stdin?.write in tasks
 ```
 
-Ownership rules:
+Ownership rules after a successful call:
 - **stdout/stderr**: Apple closes `.write`. You close `.read` when the reader task ends.
 - **stdin**: Apple closes `.read`. You close `.write` when done sending input.
+- `closeAll()` is only for pipes never handed off.
 - `StdioPipes.make()` closes any partial pipes on EMFILE and returns `nil` — always `guard let`.
 
 `make test` includes a `lint-pipes` check that fails if `= Pipe()` appears in any source file other than the one legitimate exception (`ClientRegistryService.swift`, which uses Foundation's own `Process`, not Apple Container APIs).
@@ -478,15 +507,16 @@ Ownership rules:
   - A manual stop or kill suppresses every policy for the current run. After a daemon restart, `always` restores a previously started instance, `unless-stopped` preserves a manual stop, and stopped `on-failure` instances are restored when a durable nonzero exit code and retry allowance remain (including after a manual stop); instances stay stopped when the exit code or bounded retry budget is unavailable.
   - Startup recovery uses durable instance identity and start evidence: running managed instances are adopted without another bootstrap, while stopped legacy instances lacking start evidence require an explicit start.
 
-- `docker update` supports **restart policies only** (`--restart`). CPU and memory limits cannot change after create — Apple Container runs each container in a VM whose resources are fixed at boot. Resource-only updates return an error; a restart-policy update combined with resource flags applies the policy and returns a warning for the ignored fields. Updated policies are stored durably and, like create-time policies, are honored by startup recovery after a daemon restart.
+- `docker update` changes the restart policy (`--restart`) and, on a **running** container, the memory limit (`--memory`): from 200 MiB up to what the container started with, until it stops. On a stopped or paused container a new `--memory` returns `409 Conflict`. The other resources are fixed when the VM boots: alone they return an error, combined with a supported field they are ignored with a warning. Updated policies are stored durably and, like create-time policies, are honored by startup recovery after a daemon restart.
 - `docker load` accepts tarballs from real Docker (plain, gzip or zstd compressed). Index entries whose blobs are not in the tarball are dropped on load — `docker save` on real Docker ships only the pulling platform's blobs while keeping the full multi-platform index, so only that platform is imported.
 - `docker save` works for images that were loaded from a tarball, and the `docker save | docker load` round-trip is supported. It fails with `ContentStore missing blob data` for **registry-pulled** images: Apple's Containerization pull stores the image's full multi-platform index but downloads only the local platform's blobs, and save exports the whole index ([platform limitation](https://github.com/apple/containerization)).
-- `docker rename` works only for containers that have **never been started**, which covers Compose recreation (it renames its new replacement before starting it). Apple Container has no rename and names a container by its id, so socktainer recreates the container under the new name, keeping its Docker ID. A container that has run keeps a writable root filesystem that recreating would lose, so renaming it returns `409 Conflict`.
-- `docker pause` / `docker unpause` are **not supported** — there is no freezer/checkpoint equivalent for Apple Container VMs.
-- `docker network connect` / `disconnect` are accepted as **no-ops**: Virtualization.framework offers no NIC hotplug and Apple Container has no post-create attach API, so network membership is fixed at container create. Containers on user-created networks reach each other by name through socktainer's DNS, which covers the common Compose use.
-- **Static container IPs** (`--ip`, IPAM per-container config) cannot be honored: Apple Container assigns addresses from a rotating allocator with no way to request a specific one. Name-based discovery via socktainer DNS is the supported alternative; addresses stay stable for a container's lifetime.
+- `docker rename` works on **stopped** containers, whether or not they ran, and keeps the Docker ID; a running container returns `409 Conflict`. So does one being started, or with an attach waiting for its start; if socktainer can't see that client leave (output only with a TTY, or stdin without a connection upgrade), until its next start. So does one that ran after files were copied into it before its first start (`docker cp` to a created container, Compose `configs`/`secrets` with inline content): it mounts them under its old name.
+- `docker pause` / `docker unpause` freeze and thaw the container's VM. Commands that need the guest (`exec`, `top`, `cp`, …) return `409 Conflict` while it is paused.
+- `docker network connect` / `disconnect` cannot attach or detach a network: Virtualization.framework offers no NIC hotplug and Apple Container has no post-create attach API, so network membership is fixed at container create. They succeed without effect, except that connecting to a network the container is already on adds its `--alias` names to socktainer's DNS. Containers on user-created networks reach each other by name through that DNS, which covers the common Compose use.
+- `--network container:<name>` (Compose `network_mode: service:<name>`) runs the container in the other one's VM, sharing its network; `--network none` leaves only loopback. `--network host` has no equivalent and uses the `default` network.
+- **Static container IPs** (`--ip`, `--ip6`, Compose `ipv4_address`) work on user-defined networks, when set at create and inside the network's subnet.
 - `docker top` runs `ps` inside the container, so it needs `/bin/sh` there. Images without `ps` list `PID PPID CMD` read from `/proc`, and `ps_args` are ignored.
-- Not yet implemented (endpoints answer an explicit error instead of pretending): `docker diff`, `docker search`, and `GET /distribution/{name}/json`.
+- Not yet implemented (answers an explicit error instead of pretending): `docker diff`.
 
 ### Docker Compose — inter-service DNS
 
