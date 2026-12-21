@@ -46,6 +46,25 @@ enum ContainerRestartRecovery {
         var waitTasks: [Task<Void, Never>] = []
     }
 
+    /// Containers others share the network of first: those need them running.
+    /// Each container after the one it joins (pods first, then along `container:` chains).
+    static func startOrder(_ containers: [ContainerSnapshot]) -> [ContainerSnapshot] {
+        var ordered = containers.filter { $0.configuration.networkContainer == nil }
+        guard ordered.count < containers.count else { return containers }
+        var pending = containers.filter { $0.configuration.networkContainer != nil }
+            .map { (container: $0, hexId: DockerContainerID.hexId(for: $0), joined: $0.configuration.labels[NetworkContainerMode.label]) }
+        while !pending.isEmpty {
+            let ids = Set(pending.map(\.hexId))
+            // One whose joined container isn't listed goes as soon as any; a cycle goes last as it is.
+            let isBlocked = { (joined: String?) in joined.map(ids.contains) ?? false }
+            let ready = pending.filter { !isBlocked($0.joined) }
+            guard !ready.isEmpty else { break }
+            ordered += ready.map(\.container)
+            pending.removeAll { !isBlocked($0.joined) }
+        }
+        return ordered + pending.map(\.container)
+    }
+
     static func recover(
         client: any ClientContainerProtocol,
         store: RestartPolicyOverrideStore = .shared,
@@ -65,7 +84,7 @@ enum ContainerRestartRecovery {
             return report
         }
 
-        for listed in containers {
+        for listed in startOrder(containers) {
             let hexId = DockerContainerID.hexId(for: listed)
             // Read before the state it decides on: a start since then supersedes recovery's.
             let seenGeneration = await ContainerRestartState.shared.currentGeneration(id: listed.id)

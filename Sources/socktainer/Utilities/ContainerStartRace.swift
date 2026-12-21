@@ -37,8 +37,9 @@ struct StartStateUnknownError: Error, CustomStringConvertible {
 enum ContainerStartReason: Sendable, Equatable {
     /// `/start`: begins a new restart-policy lifecycle.
     case user
-    /// The restart policy, for the run of generation `after`.
-    case restartPolicy(after: Int)
+    /// The restart policy, for the run of generation `after`. `counted`: a try of the same restart
+    /// spent its attempt already.
+    case restartPolicy(after: Int, counted: Bool = false)
     /// Recovery at startup, which saw generation `after`; the run counts as attempt `attempts`.
     case recovery(after: Int, attempts: Int)
 
@@ -46,7 +47,7 @@ enum ContainerStartReason: Sendable, Equatable {
     var after: Int? {
         switch self {
         case .user: nil
-        case .restartPolicy(let after), .recovery(let after, _): after
+        case .restartPolicy(let after, _), .recovery(let after, _): after
         }
     }
 }
@@ -65,6 +66,8 @@ enum ContainerStartOutcome: Sendable, Equatable {
 /// The Apple Container calls a start makes, replaced in tests.
 struct ContainerStartSteps: Sendable {
     var lookup: @Sendable () async throws -> ContainerSnapshot?
+    /// Throws unless the container whose network it joins (`--network container:`) runs.
+    var checkNetworkContainer: @Sendable (ContainerSnapshot) async throws -> Void = { _ in }
     var prepare: @Sendable (ContainerSnapshot) async throws -> Void
     var bootstrap: @Sendable ([FileHandle?]) async throws -> any ClientProcess
     var beforeStart: @Sendable (String) async throws -> Void = { try await ExtraHostsFile.refresh(containerId: $0) }
@@ -72,21 +75,27 @@ struct ContainerStartSteps: Sendable {
     var retryDelayNs: UInt64 = 100_000_000
     var admission = VMLifecycleAdmission.shared
 
-    /// `lookup`, retried when it failed: a start may not guess the container's state. A
+    func lookupForStart(id: String) async throws -> ContainerSnapshot {
+        guard let container = try await Self.retrying(delayNs: retryDelayNs, lookup) else { throw ClientContainerError.notFound(id: id) }
+        return container
+    }
+
+    /// `lookup`, retried when it failed: a start may not guess a container's state. A
     /// `ClientContainerError` is an answer and is rethrown; another failure, once every attempt
-    /// failed, throws `StartStateUnknownError`: the start tried nothing.
-    func lookupForStart(id: String, attempts: Int = 3) async throws -> ContainerSnapshot {
+    /// failed, throws `StartStateUnknownError`.
+    static func retrying(
+        attempts: Int = 3, delayNs: UInt64 = 100_000_000, _ lookup: () async throws -> ContainerSnapshot?
+    ) async throws -> ContainerSnapshot? {
         var attempt = 0
         while true {
             attempt += 1
             do {
-                guard let container = try await lookup() else { throw ClientContainerError.notFound(id: id) }
-                return container
+                return try await lookup()
             } catch let error as ClientContainerError {
                 throw error
             } catch {
                 if attempt >= attempts { throw StartStateUnknownError(underlying: error) }
-                if retryDelayNs > 0 { try? await Task.sleep(nanoseconds: retryDelayNs) }
+                if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
             }
         }
     }

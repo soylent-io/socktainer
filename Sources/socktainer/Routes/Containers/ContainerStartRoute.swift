@@ -95,7 +95,7 @@ extension ContainerStartRoute {
                 await ContainerStartRoute.handleFailedStart(
                     container: container, codeGeneration: codeGeneration, client: client, req: req)
                 if gone { throw Abort(.notFound, reason: "No such container: \(id)") }
-                if let abort = ContainerStartRoute.requestedAddressError(error, container: container) { throw abort }
+                if let abort = ContainerStartRoute.startError(error, container: container) { throw abort }
                 throw Abort(.internalServerError, reason: ContainerStartRoute.startFailureReason(error))
             }
             req.logger.debug("Started container \(id)")
@@ -375,15 +375,16 @@ extension ContainerStartRoute {
             }
             // A docker update or docker stop landing during the backoff sleep (up to
             // 60s) must cancel the restart decided under the old inputs.
-            let policyAfterBackoff = await RestartPolicyOverrideStore.shared.get(id: eventId) ?? restartPolicy
-            let stoppedDuringBackoff = await ContainerRestartState.shared.consumeExplicitlyStopped(id: nativeId)
-            let stillWantsRestart =
-                policyAfterBackoff.map {
+            let wantsRestart = { (stopped: Bool) async -> Bool in
+                let policy = await RestartPolicyOverrideStore.shared.get(id: eventId) ?? restartPolicy
+                return policy.map {
                     restartDecision(
                         policy: $0, exitCode: code, exitCodeKnown: exitCodeKnown, attempt: nextAttemptNumber,
-                        hasBeenManuallyStopped: explicitlyStopped || stoppedDuringBackoff)
+                        hasBeenManuallyStopped: stopped)
                 } ?? false
-            guard stillWantsRestart else {
+            }
+            let stoppedDuringBackoff = await ContainerRestartState.shared.consumeExplicitlyStopped(id: nativeId)
+            guard await wantsRestart(explicitlyStopped || stoppedDuringBackoff) else {
                 await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
                 logger.info("restart-policy: aborting restart for \(nativeId) — policy or stop state changed during backoff")
                 // It stays stopped after all, so its DNS goes as on any other exit (#579).
@@ -397,21 +398,20 @@ extension ContainerStartRoute {
             do {
                 // Counts the attempt only if it launches: a concurrent /start or /restart
                 // must not inflate RestartCount.
-                var outcome: ContainerStartOutcome?
-                for retriesLeft in (0..<5).reversed() where outcome == nil {
-                    do {
-                        outcome = try await client.startRun(id: nativeId, hexId: eventId, reason: .restartPolicy(after: generation))
-                    } catch let error as StartStateUnknownError where retriesLeft > 0 {
-                        // Nothing else would restart it.
-                        logger.warning("restart-policy: retrying the restart of \(nativeId): \(error)")
-                        try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    }
+                let outcome = try await startForRestartPolicy(
+                    id: nativeId, hexId: eventId, generation: generation, client: client
+                ) {
+                    // Removed, recreated, stopped or updated meanwhile.
+                    guard await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation),
+                        await !ContainerRestartState.shared.consumeExplicitlyStopped(id: nativeId)
+                    else { return false }
+                    return await wantsRestart(explicitlyStopped)
                 }
                 guard case .started(let started)? = outcome else {
                     await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
-                    logger.info("restart-policy: not restarting \(nativeId) — \(outcome.map { "\($0)" } ?? "")")
+                    logger.info("restart-policy: not restarting \(nativeId) — \(outcome.map { "\($0)" } ?? "removed or stopped while waiting")")
                     // An explicit stop leaves it stopped, without DNS as on any other exit (#579).
-                    if outcome == .superseded, await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) {
+                    if outcome != .alreadyRunning, await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) {
                         await unregisterDNSAfterExit(nativeId: nativeId, labels: labels, dnsServer: dnsServer)
                     }
                     return
@@ -438,7 +438,8 @@ extension ContainerStartRoute {
                 }
                 return
             }
-            await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
+            // A docker stop answered while it was still starting (304) stops it once started.
+            let stopAfterStart = await ContainerRestartState.shared.finishPendingRestart(id: nativeId)
 
             let restartedSnapshot = await ContainerStartRoute.performPostStartSetup(
                 nativeId: nativeId, hexId: eventId, client: client, dnsServer: dnsServer, healthManager: healthManager, logger: logger
@@ -469,6 +470,40 @@ extension ContainerStartRoute {
             await broadcaster.broadcast(
                 DockerEvent.simpleEvent(id: eventId, type: "container", status: "start", image: image, name: name, labels: labels)
             )
+            if stopAfterStart {
+                try? await client.stop(id: nativeId, signal: nil, timeout: nil)
+            }
+        }
+    }
+
+    /// Starts a container for its restart policy. One in another's network namespace dies with
+    /// that container's VM (in moby it stays up), so it waits for that one to run again, while
+    /// `stillWanted`. Returns nil if it stopped waiting. An unknown state is tried again too:
+    /// nothing else would restart it.
+    static func startForRestartPolicy(
+        id: String, hexId: String, generation: Int, client: ClientContainerProtocol, attempts: Int = 60, unknownStateAttempts: Int = 5,
+        delay: Duration = .seconds(1), stillWanted: () async -> Bool = { true }
+    ) async throws -> ContainerStartOutcome? {
+        var attempt = 1
+        var unknownStates = 0
+        var counted = false
+        while true {
+            do {
+                return try await client.startRun(id: id, hexId: hexId, reason: .restartPolicy(after: generation, counted: counted))
+            } catch {
+                let (cause, codeGeneration) = ClientContainerError.unwrappingFailedStart(error)
+                // It got as far as a launch.
+                if codeGeneration != nil { counted = true }
+                if cause is StartStateUnknownError {
+                    unknownStates += 1
+                    guard unknownStates < unknownStateAttempts else { throw error }
+                } else {
+                    guard (cause as? ClientContainerError)?.isNetworkContainerDown == true, attempt < attempts else { throw error }
+                    attempt += 1
+                }
+            }
+            try await Task.sleep(for: delay)
+            guard await stillWanted() else { return nil }
         }
     }
 
@@ -515,6 +550,7 @@ extension ContainerStartRoute {
             await ContainerInfoCache.shared.consumeAutoRemove(id: container.id, nativeId: container.id) == hexId
         let recorded = claim == .claimed
         guard marked || recorded else { return true }
+        let pod = await ContainerDeleteRoute.autoRemovedPodCandidate(of: container, client: client)
         do {
             try await client.delete(id: container.id)
         } catch ClientContainerError.notFound {
@@ -545,6 +581,9 @@ extension ContainerStartRoute {
             dnsServer: dnsServer,
             broadcaster: broadcaster
         )
+        if let pod {
+            await ContainerDeleteRoute.cleanUpAutoRemovedPod(pod, client: client, dnsServer: dnsServer, broadcaster: broadcaster)
+        }
         return true
     }
 
@@ -560,6 +599,14 @@ extension ContainerStartRoute {
 
     /// `present` also when the lookup failed for another reason.
     enum Presence { case present, gone }
+
+    /// moby's answer for a start that failed for a known reason, or nil.
+    static func startError(_ error: any Error, container: ContainerSnapshot?) -> Abort? {
+        if case ClientContainerError.conflict(_, let reason) = error {
+            return Abort(.conflict, reason: "cannot start container: \(reason)")
+        }
+        return NetworkContainerMode.abort(for: error) ?? requestedAddressError(error, container: container)
+    }
 
     static func isPausedError(_ error: any Error) -> Bool {
         if case ClientContainerError.paused = error { return true }

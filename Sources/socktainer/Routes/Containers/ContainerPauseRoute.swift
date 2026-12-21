@@ -44,6 +44,8 @@ struct ContainerPauseRoute: RouteCollection {
                 throw Abort(.conflict, reason: "Container \(hexId) is not paused")
             } catch ClientContainerError.notFound {
                 throw Abort(.notFound, reason: "No such container: \(id)")
+            } catch ClientContainerError.conflict(_, let reason) {
+                throw Abort(.conflict, reason: "cannot \(action) container \(hexId): \(reason)")
             } catch {
                 req.logger.error("Failed to \(action) container \(id): \(error)")
                 throw Abort(.internalServerError, reason: "Cannot \(action) container \(hexId): \(error)")

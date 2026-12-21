@@ -26,6 +26,10 @@ struct NetworkConnectRoute: RouteCollection {
             guard let container = try await client.getContainer(id: body.Container) else {
                 throw Abort(.notFound, reason: "No such container: \(body.Container)")
             }
+            // moby refuses a running one; a stopped one's endpoints are never used.
+            if container.configuration.networkContainer != nil, container.status.isActive {
+                throw Abort(.badRequest, reason: NetworkContainerMode.sharedNetworkConflict)
+            }
 
             let cidrs = ContainerStartRoute.dnsAttachmentCIDRs(in: container)
             guard container.networks.contains(where: { $0.network == network }),

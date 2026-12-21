@@ -158,7 +158,7 @@ struct HostConfig: Content {
         self.MemorySwap = nil
         self.MemoryReservation = nil
         self.KernelMemory = nil
-        self.NetworkMode = nil
+        self.NetworkMode = networkMode
         self.OomKillDisable = nil
         self.Init = nil
         self.AutoRemove = autoRemove

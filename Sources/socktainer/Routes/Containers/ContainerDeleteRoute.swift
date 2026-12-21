@@ -1,4 +1,5 @@
 import ContainerAPIClient
+import ContainerResource
 import Vapor
 
 struct ContainerDeleteRoute: RouteCollection {
@@ -79,6 +80,20 @@ extension ContainerDeleteRoute {
                         .conflict,
                         reason: "cannot remove container \"\(id)\": container is running: stop the container before removing or force remove")
                 }
+                // `replace` has taken the containers in its VM out to rebuild it.
+                if let container, await RebuildingContainers.shared.contains(container.id) {
+                    throw Abort(.conflict, reason: "cannot remove container \"\(id)\": it is being rebuilt, try again")
+                }
+                // container refuses to remove it while others share its network; stopping it first
+                // would stop them too.
+                if let container, force, container.status.isActive, container.configuration.networkContainer == nil {
+                    let guests = NetworkContainerMode.guests(of: container.id, in: try await client.list(showAll: true, filters: [:]))
+                    if !guests.isEmpty {
+                        throw Abort(
+                            .conflict,
+                            reason: "cannot remove container \"\(id)\": containers \(guests.joined(separator: ", ")) share its network namespace")
+                    }
+                }
 
                 if let healthManager = req.application.storage[HealthCheckManagerKey.self] {
                     if container == nil {
@@ -106,11 +121,13 @@ extension ContainerDeleteRoute {
                 if let container, container.status.isActive {
                     try await client.stop(id: id, signal: nil, timeout: nil)
                 }
+                let pod = await Self.autoRemovedPodCandidate(of: container, client: client)
                 try await client.delete(id: id)
                 if query.v == true {
                     await removeVolumes(
                         ContainerAnonymousVolumes.names(labels: container?.configuration.labels ?? eventLabels), req.logger)
                 }
+                if let pod { await Self.cleanUpAutoRemovedPod(pod, client: client, req: req) }
             } catch ClientContainerError.notFound {
                 if snapshot != nil || cached != nil {
                     await broadcastRemove()
@@ -119,6 +136,8 @@ extension ContainerDeleteRoute {
             } catch ClientContainerError.ambiguousId(let reference, let matches) {
                 let matchList = matches.joined(separator: ", ")
                 throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matchList)")
+            } catch ClientContainerError.conflict(_, let reason) {
+                throw Abort(.conflict, reason: "cannot remove container \"\(id)\": \(reason)")
             } catch let abort as Abort {
                 // A deliberately-thrown Abort (e.g. the running-container-without-force 409)
                 // must propagate as-is, not get rewrapped into a 500 by the catch-all below.
@@ -132,5 +151,53 @@ extension ContainerDeleteRoute {
             // Docker Engine API: DELETE /containers/{id} returns 204 No Content.
             return .noContent
         }
+    }
+}
+
+extension ContainerDeleteRoute {
+    /// The container whose VM `container` is in, if it never ran; one that ran is left to its exit
+    /// observer, whose `die` must come first. Read before `container` is deleted: container then
+    /// removes its rootfs, which tells whether it ran.
+    static func autoRemovedPodCandidate(of container: ContainerSnapshot?, client: ClientContainerProtocol) async -> ContainerSnapshot? {
+        guard let podId = container?.configuration.networkContainer, let pod = try? await client.getContainer(id: podId), pod.hasNeverStarted
+        else { return nil }
+        return pod
+    }
+
+    static func cleanUpAutoRemovedPod(_ pod: ContainerSnapshot, client: ClientContainerProtocol, req: Request) async {
+        await cleanUpAutoRemovedPod(
+            pod, client: client,
+            dnsServer: req.application.storage[SocktainerDNSServerKey.self],
+            broadcaster: req.application.storage[EventBroadcasterKey.self])
+    }
+
+    /// container removes an `--rm` container with the last container in its VM, even one that
+    /// never ran (moby keeps it). The cleanup of such a `pod` is due then.
+    static func cleanUpAutoRemovedPod(
+        _ pod: ContainerSnapshot, client: ClientContainerProtocol, dnsServer: SocktainerDNSServer?, broadcaster: EventBroadcaster?
+    ) async {
+        let hexId = DockerContainerID.hexId(for: pod)
+        // By exact id: a name that reads as a Docker id prefix would resolve to another.
+        guard let listed = try? await client.list(showAll: true, filters: [:]) else { return }
+        let state = AutoRemoveGuestProbe.state(pod.id, hexId: hexId, in: listed)
+        guard state == .gone || state == .replaced else { return }
+        let marked = await ContainerInfoCache.shared.consumeAutoRemove(id: hexId)
+        // The mark is in memory; one that never ran has no exit observer to take the recorded option.
+        // Kept by name, so a new container's once its name is reused.
+        var recorded = false
+        if state == .gone { recorded = await PreStartInjectionStore.shared.createOptions(containerId: pod.id).autoRemove }
+        guard marked || recorded else { return }
+        if state == .gone {
+            try? await PreStartInjectionStore.shared.clear(containerId: pod.id)
+        }
+        await ContainerAutoRemoveCleanup.perform(
+            hexId: DockerContainerID.hexId(for: pod),
+            nativeId: pod.id,
+            fallbackImage: pod.configuration.image.reference,
+            fallbackLabels: LabelNormalization.restore(pod.configuration.labels),
+            dnsServer: dnsServer,
+            broadcaster: broadcaster,
+            state: { _, _ in state }
+        )
     }
 }

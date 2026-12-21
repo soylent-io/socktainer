@@ -759,6 +759,32 @@ struct ContainerLifecycleTests {
         await RestartPolicyOverrideStore.shared.remove(id: "\(id)-hex")
     }
 
+    @Test("a restart-policy restart whose network container is down spends no attempt; a user's start fails and records it")
+    func networkContainerDown() async throws {
+        let id = "gate-network-down"
+        let container = try FakeAppleContainer(id)
+        let run = try generation(try await start(id, container.steps(code: 3)))
+        await container.stop()
+        #expect(await codes.waitForCode(id: id) == 3)
+        let down = ClientContainerError.networkContainerNotRunning(name: "pod", state: "exited")
+        var steps = container.steps()
+        steps.checkNetworkContainer = { _ in throw down }
+        steps.prepare = { _ in throw down }
+        let refused = steps
+        await #expect {
+            try await start(id, refused, reason: .restartPolicy(after: run))
+        } throws: { ($0 as? ClientContainerError)?.isNetworkContainerDown == true }
+        #expect(await restarts.count(id: id) == 0)
+        #expect(await codes.get(id: id) == 3)
+        await #expect {
+            try await start(id, refused)
+        } throws: { error in
+            let (cause, generation) = ClientContainerError.unwrappingFailedStart(error)
+            return (cause as? ClientContainerError)?.isNetworkContainerDown == true && generation != nil
+        }
+        #expect(await container.launches == 1)
+    }
+
     @Test("a restart whose stop fails leaves the run to its observer")
     func restartStopFails() async throws {
         let id = "gate-restart-stop-fails"

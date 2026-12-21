@@ -42,7 +42,8 @@ extension ContainerPruneRoute {
             }
 
             let result = try await client.prune(filters: parsedFilters)
-            if let broadcaster = req.application.storage[EventBroadcasterKey.self] {
+            let broadcaster = req.application.storage[EventBroadcasterKey.self]
+            if let broadcaster {
                 // moby fires a `destroy` per removed container before the aggregate prune.
                 for containerID in result.deletedContainers {
                     let snapshot = snapshotByID[containerID]
@@ -55,6 +56,11 @@ extension ContainerPruneRoute {
                             name: snapshot?.id ?? containerID,
                             labels: LabelNormalization.restore(snapshot?.configuration.labels ?? [:])))
                 }
+            }
+            await Self.cleanUpPodsRemovedWithGuests(
+                deleted: result.deletedContainers, snapshots: snapshotByID, client: client,
+                dnsServer: req.application.storage[SocktainerDNSServerKey.self], broadcaster: broadcaster)
+            if let broadcaster {
                 // The aggregate prune event carries an empty Actor.ID and the bytes reclaimed.
                 await broadcaster.broadcast(
                     DockerEvent.make(
@@ -68,6 +74,22 @@ extension ContainerPruneRoute {
         } catch {
             req.logger.error("Failed to prune containers: \(error)")
             throw Abort(.internalServerError, reason: "Failed to prune containers: \(error.localizedDescription)")
+        }
+    }
+
+    /// container removes a never-started `--rm` container with the last guest in its VM: one
+    /// prune didn't delete itself is cleaned up as on a delete of that guest. One prune deleted
+    /// had its `destroy` already.
+    static func cleanUpPodsRemovedWithGuests(
+        deleted: [String], snapshots: [String: ContainerSnapshot], client: ClientContainerProtocol,
+        dnsServer: SocktainerDNSServer?, broadcaster: EventBroadcaster?
+    ) async {
+        var seen = Set(deleted)
+        for id in deleted {
+            guard let podId = snapshots[id]?.configuration.networkContainer, seen.insert(podId).inserted,
+                let pod = snapshots[podId], pod.hasNeverStarted
+            else { continue }
+            await ContainerDeleteRoute.cleanUpAutoRemovedPod(pod, client: client, dnsServer: dnsServer, broadcaster: broadcaster)
         }
     }
 }

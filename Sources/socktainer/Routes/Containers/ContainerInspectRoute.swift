@@ -115,7 +115,8 @@ extension ContainerInspectRoute {
                 ?? RestartPolicy(Name: "no", MaximumRetryCount: nil)
 
             let containerConfig: ContainerConfig = ContainerConfig(
-                Hostname: container.id,  // Use container ID as hostname since hostName property doesn't exist
+                // The container's name, or in another's network namespace that container's, as in moby.
+                Hostname: container.configuration.networkContainer ?? container.id,
                 Domainname: container.configuration.dns?.domain,
                 User: getUserString(from: container.configuration.initProcess.user),
                 AttachStdin: false,  // no mechanism to derive this value
@@ -133,7 +134,7 @@ extension ContainerInspectRoute {
                 Volumes: nil,  // Could be derived from mounts if needed
                 WorkingDir: container.configuration.initProcess.workingDirectory.isEmpty ? nil : container.configuration.initProcess.workingDirectory,
                 Entrypoint: [container.configuration.initProcess.executable],
-                NetworkDisabled: container.configuration.networks.isEmpty,
+                NetworkDisabled: container.configuration.networks.isEmpty && container.configuration.networkContainer == nil,
                 MacAddress: nil,  // no mechanism to derive this value
                 OnBuild: nil,  // no mechanism to derive this value
                 Labels: {
@@ -189,6 +190,9 @@ extension ContainerInspectRoute {
             let hostConfig = HostConfig(
                 restartPolicy: restartPolicy,
                 portBindings: Self.hostConfigPortBindings(labels: container.configuration.labels, published: publishedPorts),
+                memory: await MemoryLimitStore.shared.limit(hexId: hexId, for: container).map { Int($0) },
+                // Only `container:<id>` and `none`: a stopped container's other mode isn't known.
+                networkMode: NetworkContainerMode.modeWithoutNetwork(of: container),
                 autoRemove: autoRemove
             )
 

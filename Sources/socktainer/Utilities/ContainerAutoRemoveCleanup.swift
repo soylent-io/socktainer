@@ -24,9 +24,125 @@ enum ContainerAutoRemoveCleanup {
         fallbackLabels: [String: String],
         dnsServer: SocktainerDNSServer?,
         broadcaster: EventBroadcaster?,
-        removeVolumes: @Sendable ([String]) async -> Void = { names in
+        removeVolumes: @escaping @Sendable ([String]) async -> Void = { names in
             await ContainerAnonymousVolumes.remove(names: names, logger: Logger(label: "socktainer.autoremove"), retries: 30)
+        },
+        state: @escaping @Sendable (_ nativeId: String, _ hexId: String) async -> AutoRemoveGuestProbe.State = {
+            await AutoRemoveGuestProbe.shared.state($0, hexId: $1)
+        },
+        pollInterval: Duration = .seconds(2),
+        maxPollInterval: Duration = .seconds(60),
+        leftAfter: Int = 5
+    ) async {
+        let cleanUp = { (nameReused: Bool, namesDropped: Bool) in
+            await Self.cleanUp(
+                hexId: hexId, nativeId: nativeId, fallbackImage: fallbackImage, fallbackLabels: fallbackLabels,
+                dnsServer: dnsServer, broadcaster: broadcaster, removeVolumes: removeVolumes, nameReused: nameReused,
+                namesDropped: namesDropped)
         }
+        // container keeps it while others share its network, and removes it with the last of them.
+        let first = await state(nativeId, hexId)
+        switch first {
+        case .gone, .present(_, guests: false): return await cleanUp(false, false)
+        case .replaced: return await cleanUp(true, false)
+        case .present(_, guests: true), .unknown: break
+        }
+        // Stopped, so its names go now, as for any container that stays stopped; its connect
+        // aliases stay recorded for a next run.
+        if let dnsServer {
+            await unregisterAliases(nativeId: nativeId, hexId: hexId, fallbackLabels: fallbackLabels, dnsServer: dnsServer, forget: false)
+        }
+        Task.detached {
+            // Its status may still be running until container handles the exit.
+            var stopped = false
+            // Unknown until a probe succeeds: one without guests is removed by container as usual.
+            var kept = first != .unknown
+            // container lists it stopped without guests for a while as it removes it, and running
+            // for a while after the exit; a run in between may go unseen.
+            var leftSamples = 0
+            var runningSamples = 0
+            // Its guests may stay stopped for good: polled less often while nothing changes.
+            var interval = pollInterval
+            while true {
+                let probed = await state(nativeId, hexId)
+                if case .present(stopped: true, guests: false) = probed, kept {
+                    leftSamples += 1
+                } else {
+                    leftSamples = 0
+                }
+                if case .present(stopped: false, guests: _) = probed {
+                    runningSamples += 1
+                } else {
+                    runningSamples = 0
+                }
+                switch probed {
+                case .gone:
+                    return await cleanUp(false, true)
+                case .replaced:
+                    return await cleanUp(true, true)
+                case .present(_, guests: false) where !kept:
+                    return await cleanUp(false, true)
+                case .present(stopped: true, guests: false) where leftSamples >= leftAfter,
+                    .present(stopped: false, guests: _) where stopped || runningSamples >= leftAfter:
+                    // Left in place, or started again: give the mark back for a DELETE or its next exit.
+                    return await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: nativeId)
+                case .present(stopped: let isStopped, guests: true):
+                    kept = true
+                    stopped = stopped || isStopped
+                case .present, .unknown:
+                    break
+                }
+                if case .present(stopped: true, guests: true) = probed {
+                    interval = min(interval * 2, maxPollInterval)
+                } else {
+                    interval = pollInterval
+                }
+                try? await Task.sleep(for: interval)
+            }
+        }
+    }
+
+    private static func unregisterAliases(
+        nativeId: String, hexId: String, fallbackLabels: [String: String], dnsServer: SocktainerDNSServer, nameReused: Bool = false,
+        forget: Bool = true
+    ) async {
+        let cached = await ContainerInfoCache.shared.get(id: hexId)
+        // A new container under the name that got the same address holds these names now.
+        if nameReused, let current = await ContainerInfoCache.shared.get(id: nativeId), current.hexId != hexId,
+            current.ip == cached?.ip
+        {
+            return
+        }
+        // A new container under the name may have recorded connect aliases already: only names
+        // still on this one's address go.
+        if nameReused, let owner = ConnectedNetworkAliases.shared.owner(nativeId: nativeId), owner != cached?.ip {
+            guard let ip = cached?.ip else { return }
+            for name in ContainerAliasCleanup.configuredNames(nativeId: nativeId, labels: cached?.labels ?? fallbackLabels) {
+                dnsServer.unregisterIfOwned(hostname: name, expectedIP: ip)
+            }
+            return
+        }
+        ContainerAliasCleanup.unregisterAllAliases(
+            nativeId: nativeId,
+            labels: cached?.labels ?? fallbackLabels,
+            cachedIP: cached?.ip,
+            dnsServer: dnsServer
+        )
+        if forget {
+            ConnectedNetworkAliases.shared.forget(nativeId: nativeId)
+        }
+    }
+
+    private static func cleanUp(
+        hexId: String,
+        nativeId: String,
+        fallbackImage: String,
+        fallbackLabels: [String: String],
+        dnsServer: SocktainerDNSServer?,
+        broadcaster: EventBroadcaster?,
+        removeVolumes: @Sendable ([String]) async -> Void,
+        nameReused: Bool,
+        namesDropped: Bool
     ) async {
         let cached = await ContainerInfoCache.shared.get(id: hexId)
         let labels = cached?.labels ?? fallbackLabels
@@ -34,14 +150,11 @@ enum ContainerAutoRemoveCleanup {
         await removeVolumes(ContainerAnonymousVolumes.names(labels: labels))
         ExtraHostsFile.remove(labels: labels)
 
-        if let dnsServer {
-            ContainerAliasCleanup.unregisterAllAliases(
-                nativeId: nativeId,
-                labels: labels,
-                cachedIP: cached?.ip,
-                dnsServer: dnsServer
-            )
-            ConnectedNetworkAliases.shared.forget(nativeId: nativeId)
+        if namesDropped {
+            // Its address may be another's by now, names included.
+            if !nameReused { ConnectedNetworkAliases.shared.forget(nativeId: nativeId) }
+        } else if let dnsServer {
+            await unregisterAliases(nativeId: nativeId, hexId: hexId, fallbackLabels: fallbackLabels, dnsServer: dnsServer, nameReused: nameReused)
         }
         if let broadcaster {
             await broadcaster.broadcast(
@@ -58,6 +171,8 @@ enum ContainerAutoRemoveCleanup {
         // `--rm` containers are reaped here instead of through DELETE, so this is where their
         // die-event bookkeeping is released. It also refuses later claims: a second observer
         // still resolving the same exit would otherwise find no record and emit another `die`.
-        await DieEventOwnership.shared.forget(id: cached?.nativeId ?? nativeId)
+        if !nameReused {
+            await DieEventOwnership.shared.forget(id: cached?.nativeId ?? nativeId)
+        }
     }
 }

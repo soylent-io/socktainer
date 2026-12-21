@@ -127,6 +127,11 @@ enum ExtraHostsFile {
             .lookup(name: network.options.hostname)?.attachment
     }
 
+    /// The hosts file generated for `configuration`, or for the container whose VM it is in.
+    static func mount(of configuration: ContainerConfiguration) -> Filesystem? {
+        configuration.mounts.first { $0.destination == guestPath && $0.source.hasPrefix(root.path + "/") }
+    }
+
     static func remove(labels: [String: String]) {
         if let directory = directory(labels: labels) {
             try? FileManager.default.removeItem(at: directory)

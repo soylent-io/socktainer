@@ -1,5 +1,6 @@
 import ContainerAPIClient
 import ContainerResource
+import Containerization
 import ContainerizationError
 import Foundation
 import Logging
@@ -249,6 +250,12 @@ enum ClientContainerError: Error {
     case renameRequiresUnstarted(id: String)
     /// The runtime refuses the change in the container's current setup, e.g. while others share its VM.
     case conflict(id: String, reason: String)
+    /// The container whose network namespace this one joins (`container:<reference>`) is gone.
+    case networkContainerGone(reference: String)
+    /// The container whose network namespace this one joins is not running.
+    case networkContainerNotRunning(name: String, state: String)
+    /// The container whose network namespace this one joins stopped and ran again during the start.
+    case networkContainerRestarting(name: String)
 
     /// The error a failed launch wraps, or `error` itself, and its exit-code generation.
     static func unwrappingFailedStart(_ error: any Error) -> (error: any Error, codeGeneration: Int?) {
@@ -263,6 +270,13 @@ extension ClientContainerError {
         return false
     }
 
+    /// The container whose network namespace this one joins exists but does not run.
+    var isNetworkContainerDown: Bool {
+        switch self {
+        case .networkContainerNotRunning, .networkContainerRestarting: return true
+        default: return false
+        }
+    }
 }
 
 /// Runs a lifecycle operation behind a durable intent, so a failed runtime call
@@ -523,12 +537,19 @@ struct ClientContainerService: ClientContainerProtocol {
             lookup: {
                 try await self.getContainer(hexId: hexId, nativeId: id)
             },
+            checkNetworkContainer: { try await self.checkNetworkContainer(of: $0) },
             prepare: { container in
+                try await self.checkNetworkContainer(of: container)
                 try await self.prepareForStart(container: container)
                 try DockerEnvFile.restore(for: container.configuration.mounts)
             },
             bootstrap: { stdio in
-                try await self.containerClient.withClient { try await $0.bootstrap(id: id, stdio: stdio) }
+                do {
+                    return try await self.containerClient.withClient { try await $0.bootstrap(id: id, stdio: stdio) }
+                } catch {
+                    guard let container = try? await self.getContainer(id: id) else { throw error }
+                    throw await Self.bootstrapFailure(of: container, error: error, lookup: { try await self.getContainer(id: $0) }) ?? error
+                }
             })
     }
 
@@ -613,24 +634,15 @@ struct ClientContainerService: ClientContainerProtocol {
     }
 
     private func applyPreStartInjections(container: ContainerSnapshot, staged: [Filesystem]) async throws {
+        // Pinned: the Docker id derives from the creation time, and the containers in its VM name it.
         var configuration = Self.pinningCreation(container)
         guard let mounts = Self.mountsWithPreStartInjections(configuration.mounts, staged: staged) else { return }
         configuration.mounts = mounts
         let rebuilt = configuration
 
-        let kernel = try await ClientKernel.getDefaultKernel(for: .current)
-        let options = await PreStartInjectionStore.shared.createOptions(containerId: container.id)
-
-        try await containerClient.withClient { try await $0.delete(id: container.id, force: true) }
-        do {
-            try await containerClient.withClient {
-                try await $0.create(configuration: rebuilt, options: options, kernel: kernel)
-            }
-        } catch {
-            // The container is gone and could not be put back. Say so plainly:
-            // a client told only that start failed would look everywhere else.
-            throw ClientContainerError.notFound(id: container.id)
-        }
+        // Put back as it was if that fails, so it isn't lost with the containers in its VM.
+        try await replace(
+            container, with: rebuilt, restoring: Self.pinningCreation(container), before: "rebuilt with the files copied into it")
     }
 
     /// Starts a container under its gate. Apple's bootstrap of a booted container and start of a
@@ -649,7 +661,11 @@ struct ClientContainerService: ClientContainerProtocol {
                     // Before the lookup: a stop that ended since shows in it.
                     let stopping = await gate.isStopping(id: id)
                     let container = try await steps.lookupForStart(id: id)
-                    guard container.status.isActiveOrStopping else { break }
+                    guard container.status.isActiveOrStopping else {
+                        // Before the attempt is counted and a slot taken: the policy tries again until that one runs.
+                        if case .restartPolicy = reason { try await steps.checkNetworkContainer(container) }
+                        break
+                    }
                     if container.status == .paused { throw ClientContainerError.paused(id: id) }
                     let run = await ContainerExitCodeStore.shared.runningRun(id: id, startedAt: container.startedDate)
                     if run == .exiting, tries > 0 {
@@ -852,6 +868,199 @@ struct ClientContainerService: ClientContainerProtocol {
         return generation
     }
 
+    private func checkNetworkContainer(of container: ContainerSnapshot) async throws {
+        // Waits out a rebuild of that one, which takes it out for a moment.
+        try await Self.checkNetworkContainer(of: container) { reference in
+            try await ContainerStartSteps.retrying { try await self.getContainer(id: reference) }
+        }
+    }
+
+    /// What a failed bootstrap of `container` throws; nil if it was booted by another request.
+    static func bootstrapFailure(
+        of container: ContainerSnapshot, error: any Error, lookup: (String) async throws -> ContainerSnapshot?
+    ) async -> (any Error)? {
+        if isBenignStartRace(error) { return nil }
+        guard let reference = NetworkContainerMode.reference(of: container) else { return error }
+        // The joined container stopped meanwhile: container says it must be running.
+        // A failed lookup keeps the bootstrap error.
+        let joined: ContainerSnapshot?
+        do { joined = try await lookup(reference) } catch _ { return error }
+        do {
+            try await checkNetworkContainer(of: container, bootstrapError: error) { _ in joined }
+        } catch let checked {
+            return checked
+        }
+        return error
+    }
+
+    /// moby's checks on the container whose network namespace `container` joins
+    /// (daemon/container_operations.go getNetworkedContainer). container runs a
+    /// container only in a running VM, so a paused one is refused too. A bootstrap that
+    /// container refused because that one was not running, while it runs again now, is
+    /// moby's restarting conflict.
+    static func checkNetworkContainer(
+        of container: ContainerSnapshot, bootstrapError: (any Error)? = nil, lookup: (String) async throws -> ContainerSnapshot?
+    ) async throws {
+        guard let reference = NetworkContainerMode.reference(of: container) else { return }
+        // The container named, which may itself be in the VM of another.
+        // A failed lookup is that failure, not a missing container.
+        guard let joined = try await lookup(reference) else {
+            throw ClientContainerError.networkContainerGone(reference: reference)
+        }
+        guard joined.status == .running else {
+            throw ClientContainerError.networkContainerNotRunning(name: joined.id, state: joined.mobyState)
+        }
+        if let bootstrapError, String(describing: bootstrapError).contains("must be running to share its network") {
+            throw ClientContainerError.networkContainerRestarting(name: joined.id)
+        }
+    }
+
+    /// Deletes `container` and creates `replacement` in its place, or `restoring` if that fails,
+    /// then throws. The containers in its VM are deleted first and created again in the new one,
+    /// as container won't delete it under them; they never ran, as it never did. One that ran
+    /// has a rootfs this would lose, which is a 409.
+    private func replace(
+        _ container: ContainerSnapshot, with replacement: ContainerConfiguration, restoring: ContainerConfiguration?,
+        before operation: String
+    ) async throws {
+        let all = try await containerClient.withClient { try await $0.list() }
+        let guests = NetworkContainerMode.guestSnapshots(of: container.id, in: all)
+        if let started = guests.first(where: { !$0.hasNeverStarted }) {
+            throw ClientContainerError.conflict(
+                id: container.id, reason: "container \(started.id) ran in its network namespace, so \(container.id) can't be \(operation)")
+        }
+        if let podId = await Self.autoRemovedPod(
+            with: container, in: all,
+            autoRemove: {
+                await Self.createOptions(of: $0).autoRemove
+            })
+        {
+            throw ClientContainerError.conflict(
+                id: container.id, reason: "\(container.id) is the last container in the network namespace of --rm container \(podId), so it can't be \(operation)")
+        }
+        let rebuilt = [container.id, replacement.id] + guests.map(\.id)
+        await RebuildingContainers.shared.insert(rebuilt)
+        do {
+            try await rebuild(container, guests: guests, with: replacement, restoring: restoring, before: operation)
+        } catch {
+            await RebuildingContainers.shared.remove(rebuilt)
+            throw error
+        }
+        await RebuildingContainers.shared.remove(rebuilt)
+    }
+
+    /// The --rm container that container would remove with `container`, its last guest, once
+    /// stopped; a running one may stop before the rebuild deletes the guest.
+    static func autoRemovedPod(
+        with container: ContainerSnapshot, in all: [ContainerSnapshot], autoRemove: (String) async -> Bool
+    ) async -> String? {
+        guard let podId = container.configuration.networkContainer, all.contains(where: { $0.id == podId }),
+            !NetworkContainerMode.guestSnapshots(of: podId, in: all).contains(where: { $0.id != container.id }),
+            await autoRemove(podId)
+        else { return nil }
+        return podId
+    }
+
+    private func rebuild(
+        _ container: ContainerSnapshot, guests: [ContainerSnapshot], with replacement: ContainerConfiguration,
+        restoring: ContainerConfiguration?, before operation: String
+    ) async throws {
+        let kernel = try await ClientKernel.getDefaultKernel(for: .current)
+        // Read before anything is deleted: container's own record goes with the bundle.
+        let options = await Self.createOptions(of: container.id)
+
+        // Read before its guests go: container removes an --rm one with them, bundle included.
+        let goesWithGuests = !guests.isEmpty && options.autoRemove
+        var detached: [(configuration: ContainerConfiguration, options: ContainerCreateOptions)] = []
+        do {
+            for guest in guests {
+                let options = await Self.createOptions(of: guest.id)
+                // Pinned first: the delete takes the directory its creation time is read from.
+                let pinned = Self.pinningCreation(guest)
+                try await containerClient.withClient { try await $0.delete(id: guest.id, force: true) }
+                detached.append((pinned, options))
+            }
+            do {
+                try await containerClient.withClient { try await $0.delete(id: container.id, force: true) }
+            } catch  where Self.refusal(error, code: .notFound) != nil && goesWithGuests {
+                // An --rm container goes with its last guest.
+            }
+        } catch {
+            if let lost = await reattach(detached, to: container.id, kernel: kernel) { throw lost }
+            // e.g. a container that joined it meanwhile.
+            throw ClientContainerError.conflict(id: container.id, reason: "\(container.id) can't be \(operation): \(error)")
+        }
+
+        do {
+            try await containerClient.withClient { try await $0.create(configuration: replacement, options: options, kernel: kernel) }
+        } catch {
+            guard let restoring,
+                (try? await containerClient.withClient { try await $0.create(configuration: restoring, options: options, kernel: kernel) }) != nil
+            else {
+                // The container is gone and could not be put back. Say so plainly:
+                // a client told only that start failed would look everywhere else.
+                Logger(label: "socktainer.containers").error("\(container.id) is gone with the containers in its VM: \(detached.map(\.configuration.id))")
+                throw ClientContainerError.notFound(id: container.id)
+            }
+            if let lost = await reattach(detached, to: container.id, kernel: kernel) { throw lost }
+            throw error
+        }
+        // Replaced: the rename or start it was for goes on, so a loss is only logged.
+        if case .conflict(_, let reason)? = await reattach(detached, to: replacement.id, kernel: kernel) {
+            Logger(label: "socktainer.containers").error("\(reason)")
+        }
+    }
+
+    /// Creates the containers `replace` deleted again, in the VM of `pod`; the error names
+    /// those it can't (`lostGuestsError`).
+    private func reattach(
+        _ guests: [(configuration: ContainerConfiguration, options: ContainerCreateOptions)], to pod: String, kernel: Kernel
+    ) async -> ClientContainerError? {
+        let lost = await Self.reattach(guests, to: pod) { guest, options in
+            try await self.containerClient.withClient { try await $0.create(configuration: guest, options: options, kernel: kernel) }
+        }
+        return Self.lostGuestsError(lost, pod: pod)
+    }
+
+    /// Creates `guests` in the VM of `pod` with `create`; returns those it could not.
+    static func reattach(
+        _ guests: [(configuration: ContainerConfiguration, options: ContainerCreateOptions)], to pod: String,
+        create: (ContainerConfiguration, ContainerCreateOptions) async throws -> Void
+    ) async -> [String] {
+        var lost: [String] = []
+        for (configuration, options) in guests {
+            var guest = configuration
+            guest.networkContainer = pod
+            do {
+                try await create(guest, options)
+            } catch {
+                Logger(label: "socktainer.containers").error("could not create \(guest.id) again in the VM of \(pod): \(error)")
+                lost.append(guest.id)
+            }
+        }
+        return lost
+    }
+
+    /// The error for guests a replacement lost; nil for none.
+    static func lostGuestsError(_ lost: [String], pod: String) -> ClientContainerError? {
+        guard !lost.isEmpty else { return nil }
+        return .conflict(
+            id: pod,
+            reason: "containers \(lost.joined(separator: ", ")) in the network namespace of \(pod) are lost: they could not be created again")
+    }
+
+    /// `id`'s create options: container's own, else socktainer's record.
+    private static func createOptions(of id: String) async -> ContainerCreateOptions {
+        if let recorded = recordedByContainer(id) { return recorded }
+        return await PreStartInjectionStore.shared.createOptions(containerId: id)
+    }
+
+    /// The create options container keeps in `id`'s bundle; socktainer's record of them may be missing.
+    static func recordedByContainer(_ id: String, root: URL = AppleContainerTimestampResolver.appSupportURL) -> ContainerCreateOptions? {
+        let url = root.appendingPathComponent("containers").appendingPathComponent(id).appendingPathComponent("options.json")
+        return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(ContainerCreateOptions.self, from: $0) }
+    }
+
     func stop(id: String, signal: String?, timeout: Int?) async throws {
         guard let container = try await getContainer(id: id) else {
             throw ClientContainerError.notFound(id: id)
@@ -945,6 +1154,9 @@ struct ClientContainerService: ClientContainerProtocol {
     static func pauseError(
         _ error: any Error, id: String, pause: Bool, lookup: () async throws -> ContainerSnapshot?
     ) async -> any Error {
+        if let reason = refusal(error) {
+            return ClientContainerError.conflict(id: id, reason: reason)  // containers share its VM
+        }
         let now: ContainerSnapshot?
         do {
             now = try await lookup()
@@ -978,12 +1190,23 @@ struct ClientContainerService: ClientContainerProtocol {
     /// Maps a setMemory failure: refused while containers share the VM (`--network container:`),
     /// or by the container's state now: removed, paused or stopped meanwhile.
     static func setMemoryError(_ error: any Error, id: String, now: ContainerSnapshot?) -> any Error {
+        if let reason = refusal(error) {
+            return ClientContainerError.conflict(id: id, reason: reason)
+        }
         guard let now else { return ClientContainerError.notFound(id: id) }
         switch now.status {
         case .running: return error
         case .paused: return ClientContainerError.paused(id: id)
         default: return ClientContainerError.notRunning(id: id)
         }
+    }
+
+    /// Why container refused an operation the container's setup does not allow, e.g. while
+    /// containers share its VM. ContainerClient wraps the apiserver's error in an internalError.
+    static func refusal(_ error: any Error, code: ContainerizationError.Code = .unsupported) -> String? {
+        let wrapped = error as? ContainerizationError
+        let chain = [wrapped, wrapped?.cause as? ContainerizationError].compactMap { $0 }
+        return chain.first { $0.isCode(code) }?.message
     }
 
     /// The runtime resumes a paused VM to signal it. moby resumes it for any signal unless
@@ -998,8 +1221,13 @@ struct ClientContainerService: ClientContainerProtocol {
         guard number == SIGKILL || number == stop else { throw ClientContainerError.paused(id: container.id) }
     }
 
+    /// Only a running container can be paused, and only a paused one unpaused. One in another's
+    /// network namespace runs in that container's VM, which pausing would freeze too.
     static func checkPausable(_ container: ContainerSnapshot, pause: Bool) throws {
         switch (container.status, pause) {
+        case (.running, true) where container.configuration.networkContainer != nil:
+            throw ClientContainerError.conflict(
+                id: container.id, reason: "it shares the network namespace of another container, which pausing it would pause too")
         case (.running, true), (.paused, false): return
         case (.paused, true): throw ClientContainerError.alreadyPaused(id: container.id)
         case (_, true): throw ClientContainerError.notRunning(id: container.id)
@@ -1025,7 +1253,13 @@ struct ClientContainerService: ClientContainerProtocol {
             throw ClientContainerError.notFound(id: id)
         }
         try await Self.removeInstance(hexId: DockerContainerID.hexId(for: container), nativeId: container.id) {
-            try await containerClient.withClient { try await $0.delete(id: container.id) }
+            do {
+                try await containerClient.withClient { try await $0.delete(id: container.id) }
+            } catch {
+                // Containers share its network, or it runs.
+                guard let reason = Self.refusal(error, code: .invalidState) else { throw error }
+                throw ClientContainerError.conflict(id: container.id, reason: reason)
+            }
         }
         // After the delete, and by the native id: the reference a client holds may
         // be a derived Docker id, and a delete that failed leaves a container that
@@ -1096,42 +1330,18 @@ struct ClientContainerService: ClientContainerProtocol {
                 throw ClientContainerError.renameRequiresUnstarted(id: oldId)
             }
 
-            // Keep the Docker id: clients hold it across the rename (Compose starts by it).
+            // Keep the Docker id: clients hold it across the rename (Compose starts by it),
+            // and pin the creation time it derives from.
             let original = Self.pinningCreation(container)
+            let restore = original
             var configuration = original
             configuration.id = newId
             configuration.labels[DockerContainerID.idSeedLabel] = original.labels[DockerContainerID.idSeedLabel] ?? oldId
             let renamed = configuration
 
-            let kernel = try await ClientKernel.getDefaultKernel(for: .current)
-            let options = await PreStartInjectionStore.shared.createOptions(containerId: oldId)
-            // Staged files and create options move first, while the container is
-            // untouched: a move that fails then fails the rename with nothing changed,
-            // where moving them last would leave a renamed container without them,
-            // and a retry with the same name has nothing left to rename.
+            // The original is put back if the rename fails, so the container isn't lost.
+            try await self.replace(container, with: renamed, restoring: restore, before: "renamed")
             try await PreStartInjectionStore.shared.move(from: oldId, to: newId)
-            do {
-                try await self.containerClient.withClient { try await $0.delete(id: oldId, force: true) }
-            } catch {
-                try? await PreStartInjectionStore.shared.move(from: newId, to: oldId)
-                throw error
-            }
-            do {
-                try await self.containerClient.withClient {
-                    try await $0.create(configuration: renamed, options: options, kernel: kernel)
-                }
-            } catch {
-                // Put the original back so a failed rename does not lose the container.
-                try? await PreStartInjectionStore.shared.move(from: newId, to: oldId)
-                do {
-                    try await self.containerClient.withClient {
-                        try await $0.create(configuration: original, options: options, kernel: kernel)
-                    }
-                } catch {
-                    throw ClientContainerError.notFound(id: oldId)
-                }
-                throw error
-            }
         }
     }
 
@@ -1167,8 +1377,7 @@ struct ClientContainerService: ClientContainerProtocol {
             // the recorder), so also stop once it's gone, then grace-poll the
             // store below. `next-exit` skips a code an earlier run left.
             while await store.get(id: id, since: baseline) == nil {
-                let current = try await containerClient.withClient { try await $0.list() }.filter { $0.id == id }.first
-                if current == nil {
+                if try await !isListed(id) {
                     var graceTries = 0
                     while await store.get(id: id, since: baseline) == nil && graceTries < 30 {
                         try await Task.sleep(nanoseconds: 100_000_000)  // 100ms
@@ -1182,7 +1391,7 @@ struct ClientContainerService: ClientContainerProtocol {
             // `removed` must block until the container is actually gone, not just
             // exited — otherwise the requested condition was never satisfied.
             if condition == .removed {
-                while (try await containerClient.withClient { try await $0.list() }.filter { $0.id == id }.first) != nil {
+                while try await isListed(id) {
                     try await Task.sleep(nanoseconds: 200_000_000)  // 200ms
                 }
             }
@@ -1190,6 +1399,16 @@ struct ClientContainerService: ClientContainerProtocol {
 
         let code = await store.get(id: id, since: baseline) ?? 0
         return RESTContainerWait(statusCode: Int64(code))
+    }
+
+    /// Whether `id` is listed, or only missing while `replace` creates it again.
+    private func isListed(_ id: String) async throws -> Bool {
+        let before = await RebuildingContainers.shared.state(of: id)
+        if before.rebuilding { return true }
+        if try await containerClient.withClient({ try await $0.list() }).contains(where: { $0.id == id }) { return true }
+        // A rebuild may have begun, deleted it and ended around the list.
+        let after = await RebuildingContainers.shared.state(of: id)
+        return after.rebuilding || after.generation != before.generation
     }
 
     /// The containers `prune(filters:)` deletes from `allContainers`, DNS sidecars already removed.
@@ -1255,7 +1474,9 @@ struct ClientContainerService: ClientContainerProtocol {
                 continue
             }
         }
-        return containersToDelete
+        // container keeps a container while others share its network: remove those first.
+        return containersToDelete.filter { $0.configuration.networkContainer != nil }
+            + containersToDelete.filter { $0.configuration.networkContainer == nil }
     }
 
     func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64) {
@@ -1268,12 +1489,16 @@ struct ClientContainerService: ClientContainerProtocol {
         let spaceReclaimed: Int64 = 0
 
         var deletedIds: [String] = []
+        var podsOfDeleted: Set<String> = []
 
         for container in containersToDelete {
             do {
                 try await Self.removeInstance(hexId: DockerContainerID.hexId(for: container), nativeId: container.id) {
-                    try await containerClient.withClient { try await $0.delete(id: container.id) }
+                    try await Self.deleteForPrune(afterGuest: podsOfDeleted.contains(container.id)) {
+                        try await containerClient.withClient { try await $0.delete(id: container.id) }
+                    }
                 }
+                if let pod = container.configuration.networkContainer { podsOfDeleted.insert(pod) }
                 // Pruning reclaims a container, so it reclaims what was staged for
                 // it too: those files are whatever a client uploaded, secrets
                 // included.
@@ -1287,4 +1512,46 @@ struct ClientContainerService: ClientContainerProtocol {
 
         return (deletedContainers: deletedIds, spaceReclaimed: spaceReclaimed)
     }
+
+    /// container removes an `--rm` container that never ran with the last container in its VM:
+    /// one whose guest `prune` deleted first is removed when its own delete finds it gone.
+    static func deleteForPrune(afterGuest: Bool, _ delete: () async throws -> Void) async throws {
+        do {
+            try await delete()
+        } catch let error as ContainerizationError where afterGuest && error.code == .notFound {}
+    }
+}
+
+/// Containers `replace` deleted and is creating again: a wait on one keeps waiting.
+actor RebuildingContainers {
+    static let shared = RebuildingContainers()
+    private var ids: [String: Int] = [:]
+    private var generation = 0
+    /// The generation of the last rebuild of each id, for `rebuilt(since:)`; the oldest go.
+    private var lastRebuild: [String: Int] = [:]
+
+    func insert(_ list: [String]) {
+        generation += 1
+        for id in list {
+            ids[id, default: 0] += 1
+            lastRebuild[id] = generation
+        }
+        if lastRebuild.count > 256 {
+            lastRebuild = lastRebuild.filter { $0.value > generation - 128 }
+        }
+    }
+    func remove(_ list: [String]) {
+        for id in list {
+            let count = (ids[id] ?? 1) - 1
+            ids[id] = count > 0 ? count : nil
+        }
+    }
+    func contains(_ id: String) -> Bool { ids[id] != nil }
+    var currentGeneration: Int { generation }
+    /// The ids being rebuilt, or whose rebuild began after `since`.
+    func rebuilt(since: Int) -> Set<String> {
+        Set(ids.keys).union(lastRebuild.filter { $0.value > since }.keys)
+    }
+    /// Whether `id` is being rebuilt, and a count that changes with every rebuild begun.
+    func state(of id: String) -> (rebuilding: Bool, generation: Int) { (ids[id] != nil, generation) }
 }

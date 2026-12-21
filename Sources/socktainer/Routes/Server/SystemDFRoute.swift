@@ -296,7 +296,7 @@ extension SystemDFRoute {
             )
         }
 
-        let networkMode = container.networks.first?.network ?? "default"
+        let networkMode = NetworkContainerMode.networkMode(of: container)
         let aliasesByNetwork = container.configuration.endpointAliasesByNetwork(dnsDomain: dnsDomain)
         let networkSettings = Dictionary(
             container.networks.map { attachment in

@@ -35,6 +35,8 @@ extension ContainerRenameRoute {
                 throw Abort(.badRequest, reason: "Invalid container name (\(name))")
             } catch ClientContainerError.nameConflict(let name) {
                 throw Abort(.conflict, reason: "Conflict. The container name \"/\(name)\" is already in use.")
+            } catch ClientContainerError.conflict(_, let reason) {
+                throw Abort(.conflict, reason: "Cannot rename container: \(reason)")
             } catch ClientContainerError.renameRequiresUnstarted(let containerId) {
                 throw Abort(
                     .conflict,

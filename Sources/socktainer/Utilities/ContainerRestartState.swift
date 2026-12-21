@@ -9,6 +9,8 @@ actor ContainerRestartState {
     private var explicitlyStopped: Set<String> = []
     private var attempts: [String: Int] = [:]
     private var pendingRestart: Set<String> = []
+    /// Stops answered 304 while a restart was pending, for the restart to honour once started.
+    private var stoppedWhilePending: Set<String> = []
     private var backoffMillis: [String: UInt64] = [:]
     private var generation: [String: Int] = [:]
     /// The run a restart is stopping: its generation, and the one in its place meanwhile.
@@ -43,6 +45,21 @@ actor ContainerRestartState {
 
     func clearPendingRestart(id: String) {
         pendingRestart.remove(id)
+        stoppedWhilePending.remove(id)
+    }
+
+    /// Marks `id` explicitly stopped if a restart is pending, in one step.
+    func markExplicitlyStoppedIfPending(id: String) -> Bool {
+        guard pendingRestart.contains(id) else { return false }
+        explicitlyStopped.insert(id)
+        stoppedWhilePending.insert(id)
+        return true
+    }
+
+    /// Ends a pending restart that went ahead; true if a stop came while it was pending.
+    func finishPendingRestart(id: String) -> Bool {
+        pendingRestart.remove(id)
+        return stoppedWhilePending.remove(id) != nil
     }
 
     func isPendingRestart(id: String) -> Bool {
@@ -73,8 +90,8 @@ actor ContainerRestartState {
         switch reason {
         case .user:
             reset(id: id)
-        case .restartPolicy:
-            return nextAttempt(id: id)
+        case .restartPolicy(_, let counted):
+            return counted ? count(id: id) : nextAttempt(id: id)
         case .recovery(_, let attempts):
             reset(id: id)
             restoreAttempts(id: id, count: attempts)
@@ -117,6 +134,7 @@ actor ContainerRestartState {
         explicitlyStopped.remove(id)
         attempts.removeValue(forKey: id)
         pendingRestart.remove(id)
+        stoppedWhilePending.remove(id)
         backoffMillis.removeValue(forKey: id)
         generation[id] = (generation[id] ?? 0) + 1
     }

@@ -67,7 +67,7 @@ extension ContainerListRoute {
                     )
                 }
 
-                let networkMode = container.networks.first?.network ?? "default"
+                let networkMode = NetworkContainerMode.networkMode(of: container)
 
                 let aliasesByNetwork = container.configuration.endpointAliasesByNetwork(dnsDomain: req.application.dnsDomain)
                 let networkSettings = Dictionary(

@@ -53,6 +53,7 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil) async throws {
     }
 
     let containerClient = ClientContainerService()
+    await AutoRemoveGuestProbe.shared.use(containerClient)
     try await RestartPolicyOverrideStore.shared.configure(storageDirectory: appleContainerAppSupportUrl)
     await PreStartInjectionStore.shared.configure(storageDirectory: appleContainerAppSupportUrl, logger: app.logger)
     let imageClient = ClientImageService(containerSystemConfig: systemConfig)
