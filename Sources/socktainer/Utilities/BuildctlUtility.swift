@@ -4,6 +4,7 @@ import Logging
 
 enum BuildctlUtility {
     static let executable = "/usr/bin/buildctl"
+    static let addressArguments = ["--addr", "unix:///run/buildkit/buildkitd.sock"]
 
     struct Command {
         let executable: String

@@ -284,8 +284,8 @@ scenario_static_ip() {
     docker run --rm --network "$n" --ip 10.231.0.50 "$ALPINE" ip -4 addr | grep >/dev/null '10.231.0.50' || fail "static ip"
 }
 
-# docker build with the CLI's default (buildx). Without BuildKit support in
-# /_ping buildx picks the docker-container driver; the image must still load.
+# docker build with the CLI's default (buildx), whose docker driver uses the
+# builder VM's BuildKit through /grpc and /session; the image must load.
 scenario_buildx_default() {
     local dir tag="${CT_PREFIX}buildx:test"
     dir=$(mktemp -d)
@@ -294,9 +294,6 @@ scenario_buildx_default() {
     local rc=0
     expect_eq buildx "$(docker run --rm "$tag" cat /f)" "image built by buildx" || rc=1
     docker rmi "$tag"
-    # The builder container and state volume that buildx made.
-    docker rm -f buildx_buildkit_default >/dev/null 2>&1
-    docker volume rm -f buildx_buildkit_default_state >/dev/null 2>&1
     rm -rf "$dir"
     return $rc
 }

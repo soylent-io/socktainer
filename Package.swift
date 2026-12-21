@@ -34,6 +34,7 @@ let package = Package(
         .package(url: "https://github.com/mw99/DataCompression.git", from: "3.9.0"),
         .package(url: "https://github.com/facebook/zstd.git", exact: "1.5.7"),
         .package(url: "https://github.com/soylent-io/dns-forwarder.git", exact: "0.2.0-multiarch.1"),
+        .package(url: "https://github.com/apple/swift-nio-http2.git", from: "1.42.0"),
     ],
     targets: [
         .executableTarget(
@@ -55,6 +56,7 @@ let package = Package(
                 .product(name: "DataCompression", package: "DataCompression"),
                 .product(name: "libzstd", package: "zstd"),
                 .product(name: "SocktainerDNSImage", package: "dns-forwarder"),
+                .product(name: "NIOHTTP2", package: "swift-nio-http2"),
                 "BuildInfo",
             ]
         ),

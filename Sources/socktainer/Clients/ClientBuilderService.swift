@@ -166,22 +166,63 @@ struct ClientBuilderService: ClientBuilderProtocol {
         }
     }
 
+    /// The builder container, started or resumed if needed. After a start, waits until
+    /// buildkitd answers on its socket: until then `buildctl dial-stdio` exits at once.
+    func runningBuilder(logger: Logger) async throws -> ContainerSnapshot {
+        let (container, wasRunning) = try await ensureBuilderRuns(logger: logger)
+        if !wasRunning {
+            try await waitForBuildKit(in: container, timeout: .seconds(60), logger: logger)
+        }
+        return container
+    }
+
+    private func waitForBuildKit(in container: ContainerSnapshot, timeout: Duration, logger: Logger) async throws {
+        let command = BuildctlUtility.Command(
+            executable: BuildctlUtility.executable,
+            arguments: BuildctlUtility.addressArguments + ["debug", "info"]
+        )
+        try await Self.retry(timeout: timeout, interval: .milliseconds(500)) {
+            _ = try await execute(command: command, in: container, actionName: "buildctl debug info", logger: logger)
+        }
+    }
+
+    /// Runs `attempt` until it succeeds; after `timeout`, throws its last error as a timeout.
+    static func retry(timeout: Duration, interval: Duration, _ attempt: () async throws -> Void) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while true {
+            do {
+                try await attempt()
+                return
+            } catch {
+                guard ContinuousClock.now < deadline else {
+                    throw ContainerizationError(.timeout, message: "BuildKit in the builder did not answer: \(error)")
+                }
+            }
+            try await Task.sleep(for: interval)
+        }
+    }
+
     private func runningBuilderContainer(logger: Logger?) async throws -> ContainerSnapshot {
+        try await ensureBuilderRuns(logger: logger).container
+    }
+
+    /// The builder container, started or resumed unless it `wasRunning`.
+    private func ensureBuilderRuns(logger: Logger?) async throws -> (container: ContainerSnapshot, wasRunning: Bool) {
         do {
             let container = try await containerClient.withClient { try await $0.get(id: builderContainerId) }
             switch Self.builderAction(for: container.status) {
             case .use:
-                return container
+                return (container, true)
             case .resume:
                 logger?.info("Builder container is paused, resuming it")
                 do {
                     try await containerClient.withClient { try await $0.resume(id: builderContainerId) }
-                    return try await containerClient.withClient { try await $0.get(id: builderContainerId) }
+                    return (try await containerClient.withClient { try await $0.get(id: builderContainerId) }, false)
                 } catch let resumeFailure {
                     // By its state now: ContainerClient wraps the runtime's errors in an internalError.
                     if let now = try? await containerClient.withClient({ try await $0.get(id: builderContainerId) }) {
                         switch Self.builderAction(for: now.status) {
-                        case .use: return now
+                        case .use: return (now, false)
                         case .resume: throw resumeFailure
                         case .start: break
                         }
@@ -194,7 +235,7 @@ struct ClientBuilderService: ClientBuilderProtocol {
         } catch let error as ContainerizationError where error.code == .notFound {
             logger?.info("Builder container not found, creating a new builder instance")
         }
-        return try await startBuilder(logger: logger)
+        return (try await startBuilder(logger: logger), false)
     }
 
     /// Starts the builder with apple/container's own `Builder.start`, which `container build`
