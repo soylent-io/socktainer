@@ -79,9 +79,25 @@ enum NetworkContainerMode {
         joined.configuration.networkContainer ?? joined.id
     }
 
-    /// The containers in the VM of `id`, in list order.
+    /// The containers in the VM of `id`, in list order. Not the stopped ones left from a deleted
+    /// container of that name: their label names neither `id` nor another container in its VM.
     static func guestSnapshots(of id: String, in containers: [ContainerSnapshot]) -> [ContainerSnapshot] {
-        containers.filter { $0.configuration.networkContainer == id }
+        let named = containers.filter { $0.configuration.networkContainer == id }
+        guard !named.isEmpty, let pod = containers.first(where: { $0.id == id }) else { return named }
+        var members: Set<String> = [DockerContainerID.hexId(for: pod)]
+        var guests: Set<String> = []
+        while true {
+            let found = named.filter { guest in
+                guard !guests.contains(guest.id) else { return false }
+                // container frees a deleted container's name only once none of its guests run.
+                guard guest.status == .stopped, let joined = guest.configuration.labels[label] else { return true }
+                return members.contains(joined)
+            }
+            guard !found.isEmpty else { break }
+            guests.formUnion(found.map(\.id))
+            members.formUnion(found.map { DockerContainerID.hexId(for: $0) })
+        }
+        return named.filter { guests.contains($0.id) }
     }
 
     /// The native ids of the containers in the VM of `id`, sorted.
@@ -132,17 +148,15 @@ enum NetworkContainerMode {
     }
 }
 
-/// What container does with an exited `--rm` container: it keeps one others share the network
-/// of, and removes it with the last of them. Uses the client set at startup; without one (tests),
+/// Whether container still lists an exited `--rm` container: it drops one at its exit, though the
+/// VM runs on for those sharing its network. Uses the client set at startup; without one (tests),
 /// every container is gone.
 actor AutoRemoveGuestProbe {
     enum State: Sendable, Equatable {
         case gone
         /// Gone, and a new container has its name.
         case replaced
-        /// The list failed.
-        case unknown
-        case present(stopped: Bool, guests: Bool)
+        case present
     }
 
     static let shared = AutoRemoveGuestProbe()
@@ -150,17 +164,15 @@ actor AutoRemoveGuestProbe {
 
     func use(_ client: any ClientContainerProtocol) { self.client = client }
 
-    func state(_ nativeId: String, hexId: String) async -> State {
-        guard let client else { return .gone }
-        guard let containers = try? await client.list(showAll: true, filters: [:]) else { return .unknown }
-        return Self.state(nativeId, hexId: hexId, in: containers)
+    /// Every container listed; nil if the list failed.
+    func containers() async -> [ContainerSnapshot]? {
+        guard let client else { return [] }
+        return try? await client.list(showAll: true, filters: [:])
     }
 
     /// Found by its Docker id, which a rename keeps; a new container under its name is not it.
     static func state(_ nativeId: String, hexId: String, in containers: [ContainerSnapshot]) -> State {
-        guard let container = containers.first(where: { DockerContainerID.hexId(for: $0) == hexId }) else {
-            return containers.contains { $0.id == nativeId } ? .replaced : .gone
-        }
-        return .present(stopped: container.status == .stopped, guests: !NetworkContainerMode.guests(of: container.id, in: containers).isEmpty)
+        if containers.contains(where: { DockerContainerID.hexId(for: $0) == hexId }) { return .present }
+        return containers.contains { $0.id == nativeId } ? .replaced : .gone
     }
 }

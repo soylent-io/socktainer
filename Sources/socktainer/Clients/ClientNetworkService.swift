@@ -9,6 +9,9 @@ protocol ClientNetworkProtocol: Sendable {
     func list(filters: String?, logger: Logger) async throws -> [RESTNetworkSummary]
     func getNetwork(id: String, logger: Logger) async throws -> RESTNetworkSummary?
     func delete(id: String, logger: Logger) async throws
+    /// The containers that keep `network` from being deleted, by name: any configured on it, a
+    /// deleted one whose VM still runs included. Not its DNS sidecar.
+    func referringContainers(network: String) async throws -> [String]
     func create(name: String, labels: [String: String], ipv4Subnet: String?, mode: NetworkMode, logger: Logger) async throws -> RESTNetworkCreate
 }
 
@@ -158,6 +161,17 @@ struct ClientNetworkService: ClientNetworkProtocol {
     func delete(id: String, logger: Logger) async throws {
         try await networkClient.withClient { try await $0.delete(id: id) }
         logger.debug("Deleted network with id: \(id)")
+    }
+
+    func referringContainers(network: String) async throws -> [String] {
+        let containers = ClientContainerService.withoutDNSSidecars(try await ContainerClient().list())
+        return Self.referringContainers(network: network, in: containers, retired: RetiredPod.all())
+    }
+
+    static func referringContainers(network: String, in containers: [ContainerSnapshot], retired: [RetiredPod]) -> [String] {
+        let listed = containers.filter { ($0.configuration.networks.map(\.network) + $0.networks.map(\.network)).contains(network) }
+        let deleted = retired.filter { $0.networks.contains { $0.network == network } }
+        return Set(listed.map(\.id) + deleted.map(\.id)).sorted()
     }
 
     func create(name: String, labels: [String: String], ipv4Subnet: String?, mode: NetworkMode, logger: Logger) async throws -> RESTNetworkCreate {

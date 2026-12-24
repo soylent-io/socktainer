@@ -21,6 +21,8 @@ enum ContainerAnonymousVolumes {
         return Array(Set(names)).sorted()
     }
 
+    /// Returns the volumes that are neither removed nor gone.
+    @discardableResult
     static func remove(
         names: [String], logger: Logger, retries: Int = 0, retryDelayNanoseconds: UInt64 = 100_000_000,
         delete: @Sendable (String) async throws -> Void = { name in
@@ -30,8 +32,10 @@ enum ContainerAnonymousVolumes {
             // still references this volume. Never force removal of shared data.
             try await ClientVolume.delete(name: name)
         }
-    ) async {
-        for name in Set(names).sorted() {
+    ) async -> [String] {
+        var left: [String] = []
+        let names = Set(names).sorted()
+        for (index, name) in names.enumerated() {
             var attempt = 0
             while true {
                 do {
@@ -44,16 +48,18 @@ enum ContainerAnonymousVolumes {
                         attempt += 1
                         do {
                             try await Task.sleep(nanoseconds: retryDelayNanoseconds)
-                        } catch { return }
+                        } catch { return left + names[index...] }
                         continue
                     }
                     if !VolumeNotFound.matches(error) {
                         logger.warning("Anonymous volume \(name) retained: \(error)")
+                        left.append(name)
                     }
                     break
                 }
             }
         }
+        return left
     }
 
     private static func isInUse(_ error: any Error) -> Bool {

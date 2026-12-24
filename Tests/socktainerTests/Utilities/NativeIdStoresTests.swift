@@ -438,38 +438,13 @@ struct NativeIdStoresTests {
         #expect(await followed.lookups == ["\(seed)-2"])
     }
 
-    @Test("an --rm pod renamed while kept for its guests is probed and cleaned up under its new name")
-    func podPollFollowsRename() async throws {
-        let old = Self.unique("pod")
-        let new = "\(old)-2"
-        let hexId = Self.unique("hex")
-        ConnectedNetworkAliases.shared.set(nativeId: old, network: "n", aliases: ["db"])
-        let probes = StateSequence([])
-        await ContainerAutoRemoveCleanup.perform(
-            hexId: hexId, nativeId: old, fallbackImage: "i", fallbackLabels: [:], dnsServer: nil, broadcaster: nil,
-            removeVolumes: { _ in },
-            state: { id, _ in
-                await probes.record(id)
-                // Renamed while kept: then gone with its last guest.
-                if id == old {
-                    await NativeIdStores.rename(from: old, to: new, hexId: hexId)
-                    return .present(stopped: true, guests: true)
-                }
-                return .gone
-            },
-            pollInterval: .milliseconds(10))
-        #expect(try await pollUntil(timeoutSeconds: 5) { await probes.ids.contains(new) })
-        #expect(try await pollUntil(timeoutSeconds: 5) { ConnectedNetworkAliases.shared.all(nativeId: new).isEmpty })
-    }
 }
 
 private actor StateSequence {
     private var states: [ContainerRestartState.ExitHandling]
-    private(set) var ids: [String] = []
     init(_ states: [ContainerRestartState.ExitHandling]) { self.states = states }
     var remaining: Int { states.count }
     func next() -> ContainerRestartState.ExitHandling { states.isEmpty ? .handled : states.removeFirst() }
-    func record(_ id: String) { ids.append(id) }
 }
 
 /// An exit observer that, once the rename waits, looks the container up under `admission`.

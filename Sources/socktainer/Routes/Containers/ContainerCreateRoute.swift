@@ -624,6 +624,7 @@ extension ContainerCreateRoute {
             // Named volumes worth a copy-up, collected here and populated once the
             // container exists: the image's contents are only reachable from it.
             var copyUpCandidates: [(source: String, destination: String)] = []
+            var preexistingSources: Set<String> = []
 
             // Docker creates missing bind-mount source directories on the host automatically.
             // Parser.mounts() validates that the source path exists and throws if not, so we
@@ -801,6 +802,7 @@ extension ContainerCreateRoute {
                         )
                         if volume.format == "ext4" {
                             copyUpCandidates.append((source: volume.source, destination: parsed.destination))
+                            if existingVolume != nil { preexistingSources.insert(volume.source) }
                         }
                         resolvedMounts.append(volumeMount)
                     }
@@ -816,11 +818,13 @@ extension ContainerCreateRoute {
 
                 // Never trust a client-supplied value: it names a directory socktainer deletes.
                 containerConfiguration.labels[ExtraHostsFile.label] = nil
-                // moby shares the joined container's /etc/hosts; the label stays with that one.
+                // moby shares the joined container's /etc/hosts. The label has it removed with the
+                // last container that mounts it.
                 if let hosts = networkJoin.flatMap({ ExtraHostsFile.mount(of: $0.configuration) }),
                     !resolvedMounts.contains(where: { $0.destination == ExtraHostsFile.guestPath })
                 {
                     resolvedMounts.append(hosts)
+                    containerConfiguration.labels[ExtraHostsFile.label] = ExtraHostsFile.labelValue(of: hosts)
                 }
 
                 containerConfiguration.mounts = resolvedMounts
@@ -890,7 +894,8 @@ extension ContainerCreateRoute {
                         // Withdrawn, not cleared: on a name already in use, the options and
                         // staged files under that name are the existing container's.
                         await PreStartInjectionStore.shared.withdraw(claim)
-                        ExtraHostsFile.remove(labels: containerConfiguration.labels)
+                        // One it shares is the joined container's.
+                        if networkJoin == nil { ExtraHostsFile.remove(labels: containerConfiguration.labels) }
                         throw error
                     }
                     await PreStartInjectionStore.shared.confirm(claim)
@@ -899,6 +904,18 @@ extension ContainerCreateRoute {
                     await ContainerExitCodeStore.shared.forget(id: containerConfiguration.id)
                     container = try await containerClient.get(id: containerConfiguration.id)
                     req.logger.debug("Container created successfully with ID: \(container.id)")
+                    if !copyUpCandidates.isEmpty {
+                        var held = preexistingSources
+                        do {
+                            held = ContainerCreateRoute.imagesOfOwnersWithGuests(in: try await containerClient.list())
+                        } catch {
+                            req.logger.warning("[volume-copyup] could not list the containers: \(error)")
+                        }
+                        for volume in copyUpCandidates where held.contains(volume.source) {
+                            req.logger.warning("[volume-copyup] \(volume.destination) skipped: a VM shared by several containers may have the volume attached")
+                        }
+                        copyUpCandidates.removeAll { held.contains($0.source) }
+                    }
                     ContainerCreateRoute.populateEmptyVolumes(copyUpCandidates, for: container, logger: req.logger)
                 } catch {
                     req.logger.error("Failed to create container: \(error)")
@@ -1214,6 +1231,15 @@ extension ContainerCreateRoute {
             }
             return result
         }
+    }
+
+    /// The disk images of containers, stopped or not, whose VM runs others sharing their network.
+    /// Copy-up replaces the image file, and such a container can't start in its VM again with
+    /// another file than the one attached.
+    static func imagesOfOwnersWithGuests(in containers: [ContainerSnapshot]) -> Set<String> {
+        let ids = Set(containers.filter { $0.status != .stopped }.compactMap(\.configuration.networkContainer))
+        let owners = containers.filter { ids.contains($0.id) }
+        return Set(owners.flatMap(\.configuration.mounts).filter(\.isBlock).map(\.source))
     }
 
     /// Docker's copy-up: an empty named volume mounted over a path the image

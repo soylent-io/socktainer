@@ -57,3 +57,17 @@
     once container removes it; if X runs again meanwhile, its mark is kept for its next exit.
     Until then `docker run --rm X` waits on `condition=removed` (Docker removes X at once).
   - Inspect reports `HostConfig.NetworkMode` only for a guest (it was null before).
+- **P6 — container 1.8.0-multiarch.12, replaces what P2, P4 and P5 say of X's end.** X stops,
+  exits (`--rm` too) or is removed (`docker rm [-f]`) without its guests, as in moby. Its VM, name
+  and volumes stay in use until the last guest stops.
+  - An `--rm` X is cleaned up at its exit. Anonymous volumes its VM still holds (`--rm`, `rm -v`)
+    are recorded in `socktainer-held-volumes.json` and removed after a container event finds
+    them free.
+  - The generated /etc/hosts goes with the last container that mounts it.
+  - Copy-up skips a volume that an X with running guests mounts: replacing the file its VM
+    has attached would keep X from starting again.
+  - A network that a container, or a deleted X's VM, is on isn't removed or pruned, and keeps its
+    DNS sidecar: `docker network rm` is moby's 403 "has active endpoints".
+  - container no longer removes a never-started `--rm` X with its last guest, as in moby.
+  - Rebuilding any guest of an `--rm` X is a 409: X may exit meanwhile, and the guest could not be
+    created again. Removing another X during the rebuild is a 409 too.

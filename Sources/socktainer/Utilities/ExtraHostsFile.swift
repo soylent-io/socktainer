@@ -102,7 +102,8 @@ enum ExtraHostsFile {
     static func refresh(containerId: String) async throws {
         let snapshot = try await ContainerClient().get(id: containerId)
         let configuration = snapshot.configuration
-        guard let directory = directory(labels: configuration.labels) else { return }
+        // A container in another's VM shares that one's file.
+        guard configuration.networkContainer == nil, let directory = directory(labels: configuration.labels) else { return }
         let extraHosts = try JSONDecoder().decode(
             [String].self, from: Data(contentsOf: directory.appendingPathComponent("extra-hosts.json")))
         let hostname = configuration.networks.first?.options.hostname ?? configuration.id
@@ -132,9 +133,17 @@ enum ExtraHostsFile {
         configuration.mounts.first { $0.destination == guestPath && $0.source.hasPrefix(root.path + "/") }
     }
 
-    static func remove(labels: [String: String]) {
-        if let directory = directory(labels: labels) {
-            try? FileManager.default.removeItem(at: directory)
-        }
+    /// The value of `label` for a container that shares the generated file of `mount`.
+    static func labelValue(of mount: Filesystem) -> String {
+        URL(fileURLWithPath: mount.source).deletingLastPathComponent().lastPathComponent
+    }
+
+    /// Removes the generated file, unless one of `containers` mounts it: those in the VM of a
+    /// removed container keep it until the last of them goes.
+    static func remove(labels: [String: String], unlessMountedBy containers: [ContainerSnapshot] = []) {
+        guard let directory = directory(labels: labels) else { return }
+        let file = directory.appendingPathComponent("hosts").path
+        guard !containers.contains(where: { mount(of: $0.configuration)?.source == file }) else { return }
+        try? FileManager.default.removeItem(at: directory)
     }
 }

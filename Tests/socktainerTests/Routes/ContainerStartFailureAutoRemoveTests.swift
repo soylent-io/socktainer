@@ -150,7 +150,7 @@ struct ContainerStartFailureAutoRemoveTests {
         #expect(await ContainerAutoRemoveCleanup.claimForExit(markId: hexId, nativeId: container.id))
         await ContainerAutoRemoveCleanup.perform(
             hexId: hexId, nativeId: container.id, fallbackImage: "alpine", fallbackLabels: [:], dnsServer: nil,
-            broadcaster: nil, removeVolumes: { _ in })
+            broadcaster: nil, removeVolumes: { _, _ in })
         let broadcaster = EventBroadcaster()
         let mock = StaticSnapshotClientMock(snapshot: container, deleteError: ClientContainerError.notFound(id: container.id))
 

@@ -209,6 +209,7 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil) async throws {
     // Initialize broadcaster
     let broadcaster = EventBroadcaster()
     app.storage[EventBroadcasterKey.self] = broadcaster
+    await HeldVolumeRemovals.shared.configure(storageDirectory: appleContainerAppSupportUrl, broadcaster: broadcaster)
     let externalEventWatcher = ExternalEventWatcher(broadcaster: broadcaster, imageClient: imageClient, logger: app.logger)
     app.storage[AppleContainerAppSupportUrlKey.self] = appleContainerAppSupportUrl
     let healthCheckManager = HealthCheckManager(broadcaster: broadcaster)

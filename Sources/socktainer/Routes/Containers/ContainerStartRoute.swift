@@ -552,7 +552,6 @@ extension ContainerStartRoute {
             await ContainerInfoCache.shared.consumeAutoRemove(id: container.id, nativeId: container.id) == hexId
         let recorded = claim == .claimed
         guard marked || recorded else { return true }
-        let pod = await ContainerDeleteRoute.autoRemovedPodCandidate(of: container, client: client)
         do {
             try await client.delete(id: container.id)
         } catch ClientContainerError.notFound {
@@ -583,9 +582,6 @@ extension ContainerStartRoute {
             dnsServer: dnsServer,
             broadcaster: broadcaster
         )
-        if let pod {
-            await ContainerDeleteRoute.cleanUpAutoRemovedPod(pod, client: client, dnsServer: dnsServer, broadcaster: broadcaster)
-        }
         return true
     }
 

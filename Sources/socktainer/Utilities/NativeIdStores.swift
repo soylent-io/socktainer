@@ -18,7 +18,7 @@ protocol NativeIdKeyed: AnyObject, Sendable {
 /// `MemoryLimitStore`, `AutoRemoveGuestProbe`), which a rename keeps; `RebuildingContainers`,
 /// only set under the pre-start slot that a rename holds.
 ///
-/// Tasks that outlive a rename (`docker wait`, the `--rm` pod poll) resolve the container's
+/// Tasks that outlive a rename (`docker wait`) resolve the container's
 /// native id by its Docker id (`nativeId(_:hexId:)`). Exit observers don't: a rename waits
 /// until the exit is handled (`ContainerRestartState.exitHandling`). Nor do starts (`RenameExclusion`).
 enum NativeIdStores {

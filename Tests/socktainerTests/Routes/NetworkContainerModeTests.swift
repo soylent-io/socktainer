@@ -237,35 +237,23 @@ struct NetworkContainerModeTests {
         let wrapped = ContainerizationError(.internalError, message: "failed to pause", cause: refusal)
         #expect(ClientContainerService.refusal(wrapped) == refusal.message)
         #expect(ClientContainerService.refusal(ContainerizationError(.invalidState, message: "not running")) == nil)
-        // A delete container refuses while others share the network.
-        let deleteRefusal = ContainerizationError(.invalidState, message: "container pod can not be deleted: containers guest share its network")
+        // A delete container refuses while it runs.
+        let deleteRefusal = ContainerizationError(.invalidState, message: "container pod is running and can not be deleted")
         #expect(ClientContainerService.refusal(deleteRefusal, code: .invalidState) == deleteRefusal.message)
     }
 
-    @Test("a running container others share the network of isn't stopped to be removed")
-    func deleteRunningPod() async throws {
-        let client = NetworkContainerClient([
-            snapshot("pod", status: .running), snapshot("guest-b", joining: "pod"), snapshot("guest-a", joining: "pod"), snapshot("other"),
-        ])
-        try await withRoutes({ try $0.register(collection: ContainerDeleteRoute(client: client)) }) { app in
-            try await app.testing().test(.DELETE, "/v1.51/containers/pod?force=true") { res async in
-                #expect(res.status == .conflict)
-                #expect(res.body.string.contains("cannot remove container \\\"pod\\\": containers guest-a, guest-b share its network namespace"))
+    @Test("removing a container leaves those sharing its network, as moby does")
+    func deletePod() async throws {
+        let guest = snapshot("guest", joining: "pod", status: .running)
+        for (status, query, calls) in [(RuntimeStatus.running, "?force=true", ["stop pod", "delete pod"]), (.stopped, "", ["delete pod"])] {
+            let client = NetworkContainerClient([snapshot("pod", status: status), guest])
+            try await withRoutes({ try $0.register(collection: ContainerDeleteRoute(client: client)) }) { app in
+                try await app.testing().test(.DELETE, "/v1.51/containers/pod\(query)") { res async in
+                    #expect(res.status == .noContent)
+                }
             }
+            #expect(await client.calls == calls)
         }
-        #expect(await client.calls.isEmpty)
-    }
-
-    @Test("container's refusal to remove a container others share the network of is a 409")
-    func deleteStoppedPod() async throws {
-        let client = NetworkContainerClient([snapshot("pod"), snapshot("guest", joining: "pod")])
-        try await withRoutes({ try $0.register(collection: ContainerDeleteRoute(client: client)) }) { app in
-            try await app.testing().test(.DELETE, "/v1.51/containers/pod") { res async in
-                #expect(res.status == .conflict)
-                #expect(res.body.string.contains("cannot remove container \\\"pod\\\": container pod can not be deleted"))
-            }
-        }
-        #expect(await client.calls.isEmpty)
     }
 
     @Test("a running container in another's network namespace can't connect to a network")
@@ -313,29 +301,121 @@ struct NetworkContainerModeTests {
         }
     }
 
-    @Test(
-        "an --rm container others share the network of is cleaned up once container removes it",
-        arguments: [
-            [AutoRemoveGuestProbe.State.present(stopped: true, guests: true), .unknown, .present(stopped: true, guests: true), .gone],
-            // Still running until container handles the exit: not a new run.
-            [.present(stopped: false, guests: true), .present(stopped: false, guests: true), .gone],
-            // Probes that fail don't decide anything.
-            [.unknown, .unknown, .present(stopped: true, guests: true), .gone],
-            [.unknown, .present(stopped: true, guests: false)],
-            // Listed without guests for a moment while container removes it.
-            [.present(stopped: true, guests: true), .present(stopped: true, guests: true), .present(stopped: true, guests: false), .gone],
-        ])
-    func autoRemoveKeptForGuests(states: [AutoRemoveGuestProbe.State]) async throws {
+    @Test("an --rm container is cleaned up at its exit; its volumes wait while others run in its VM", arguments: [RuntimeStatus.running, .stopped])
+    func autoRemoveWithGuests(guestStatus: RuntimeStatus) async throws {
         let id = "rm-pod-\(UUID().uuidString)"
-        let probe = StateProbe(states)
+        let labels = [ContainerAnonymousVolumes.label: try ContainerAnonymousVolumes.encode(["v"])]
         let removed = Flag()
-        await ContainerInfoCache.shared.set(hexId: id, nativeId: id, image: "alpine", labels: [:])
+        let deferred = Flag()
+        await ContainerInfoCache.shared.set(hexId: id, nativeId: id, image: "alpine", labels: labels)
         await ContainerAutoRemoveCleanup.perform(
             hexId: id, nativeId: id, fallbackImage: "alpine", fallbackLabels: [:], dnsServer: nil, broadcaster: nil,
-            removeVolumes: { _ in await removed.set() }, state: { _, _ in await probe.next() }, pollInterval: .milliseconds(10))
-        #expect(try await pollUntil(timeoutSeconds: 30) { await ContainerInfoCache.shared.get(id: id) == nil })
-        #expect(await removed.value)
-        #expect(await probe.remaining == 0)
+            removeVolumes: { names, _ in if names == ["v"] { await removed.set() } },
+            deferVolumes: { names, owner in if names == ["v"], owner == id { await deferred.set() } },
+            containers: { [snapshot("guest", joining: id, status: guestStatus)] })
+        #expect(await ContainerInfoCache.shared.get(id: id) == nil)
+        #expect(await deferred.value == (guestStatus == .running))
+        #expect(await removed.value == (guestStatus == .stopped))
+    }
+
+    @Test("stopped guests of a deleted container aren't those of a new one under its name")
+    func leftoverGuests() {
+        func labels(_ joined: ContainerSnapshot, seed: String? = nil) -> [String: String] {
+            var labels = [NetworkContainerMode.label: DockerContainerID.hexId(for: joined)]
+            labels[DockerContainerID.idSeedLabel] = seed
+            return labels
+        }
+        let old = snapshot("pod", labels: [DockerContainerID.idSeedLabel: "old"])
+        let pod = snapshot("pod", labels: [DockerContainerID.idSeedLabel: "new"])
+        let left = snapshot("left", joining: "pod", labels: labels(old))
+        let leftChained = snapshot("left-chained", joining: "pod", labels: labels(left))
+        let guest = snapshot("guest", joining: "pod", labels: labels(pod))
+        let chained = snapshot("chained", joining: "pod", labels: labels(guest))
+        // It joined a container deleted since.
+        let running = snapshot("running", joining: "pod", labels: labels(left), status: .running)
+        let unlabelled = snapshot("unlabelled", joining: "pod")
+        #expect(
+            NetworkContainerMode.guestSnapshots(of: "pod", in: [leftChained, chained, left, guest, pod, unlabelled]).map(\.id)
+                == ["chained", "guest", "unlabelled"])
+        #expect(NetworkContainerMode.guests(of: "pod", in: [running, pod]) == ["running"])
+        // A rename keeps the Docker id the label names.
+        let renamed = snapshot("pod2", labels: [DockerContainerID.idSeedLabel: "new"])
+        let moved = snapshot("guest", joining: "pod2", labels: labels(pod))
+        #expect(NetworkContainerMode.guests(of: "pod2", in: [renamed, moved]) == ["guest"])
+    }
+
+    @Test("copy-up skips the volumes of a container whose VM runs guests")
+    func imagesOfOwnersWithGuests() {
+        func owner(_ id: String, status: RuntimeStatus = .stopped) -> ContainerSnapshot {
+            var owner = snapshot(id, status: status)
+            owner.configuration.mounts = [
+                .volume(name: id, format: "ext4", source: "/volumes/\(id)/volume.img", destination: "/data", options: []),
+                .virtiofs(source: "/tmp/\(id)", destination: "/bind", options: []),
+            ]
+            return owner
+        }
+        let containers = [
+            owner("pod"), snapshot("guest", joining: "pod", status: .running),
+            owner("idle-pod"), snapshot("idle-guest", joining: "idle-pod"),
+            owner("running", status: .running), snapshot("other-guest", joining: "running", status: .running), owner("stopped"),
+            owner("alone", status: .running),
+        ]
+        #expect(ContainerCreateRoute.imagesOfOwnersWithGuests(in: containers) == ["/volumes/pod/volume.img", "/volumes/running/volume.img"])
+    }
+
+    @Test("a guest is rebuilt only while the container whose VM it is in can't go")
+    func rebuildHoldsOwner() async throws {
+        let guest = snapshot("guest", joining: "pod")
+        let all = [snapshot("pod", status: .running), guest]
+        #expect(try await ClientContainerService.owner(of: guest, in: all, before: "renamed") { _ in false } == "pod")
+        #expect(try await ClientContainerService.owner(of: all[0], in: all, before: "renamed") { _ in true } == nil)
+        await #expect(throws: ClientContainerError.self) {
+            try await ClientContainerService.owner(of: guest, in: all, before: "renamed") { $0 == "pod" }
+        }
+        await #expect(throws: ClientContainerError.self) {
+            try await ClientContainerService.owner(of: guest, in: [guest], before: "renamed") { _ in false }
+        }
+    }
+
+    @Test("a network a container or its running VM is on keeps its DNS sidecar and isn't removed")
+    func networkInUse() async throws {
+        func onNetwork(_ container: ContainerSnapshot) -> ContainerSnapshot {
+            var container = container
+            container.configuration.networks = [.init(network: "mynet", options: .init(hostname: container.id))]
+            return container
+        }
+        let owner = onNetwork(snapshot("pod"))
+        let deleted = RetiredPod(id: "deleted", networks: owner.configuration.networks)
+        let containers = [owner, snapshot("guest", joining: "pod", status: .running)]
+        #expect(ClientNetworkService.referringContainers(network: "mynet", in: containers, retired: [deleted]) == ["deleted", "pod"])
+        #expect(ClientNetworkService.referringContainers(network: "other", in: containers, retired: [deleted]).isEmpty)
+
+        let client = ReferredNetworkClient(referring: ["used": ["pod"]])
+        try await withRoutes({
+            try $0.register(collection: NetworkDeleteRoute(client: client))
+            try $0.register(collection: NetworkPruneRoute(client: client))
+        }) { app in
+            try await app.testing().test(.DELETE, "/v1.51/networks/used") { res async in
+                #expect(res.status == .forbidden)
+                #expect(res.body.string.contains("network used has active endpoints"))
+            }
+            try await app.testing().test(.POST, "/v1.51/networks/prune") { res async in #expect(res.status == .ok) }
+        }
+        #expect(await client.deleted == ["free"])
+    }
+
+    @Test("the generated /etc/hosts goes with the last container that mounts it")
+    func hostsRemovedWithLastMount() throws {
+        let generated = try ExtraHostsFile.create(extraHosts: ["a:1.2.3.4"], hostname: "pod")
+        var guest = snapshot("guest", joining: "pod")
+        guest.configuration.mounts = [generated.mount]
+        // A guest's label names the file too.
+        let labels = [ExtraHostsFile.label: ExtraHostsFile.labelValue(of: generated.mount)]
+        #expect(labels[ExtraHostsFile.label] == generated.label)
+        ExtraHostsFile.remove(labels: labels, unlessMountedBy: [snapshot("other"), guest])
+        #expect(FileManager.default.fileExists(atPath: generated.mount.source))
+        ExtraHostsFile.remove(labels: labels, unlessMountedBy: [snapshot("other")])
+        #expect(!FileManager.default.fileExists(atPath: generated.mount.source))
     }
 
     @Test("a rebuild that can't create a guest again names it, and fails")
@@ -359,82 +439,18 @@ struct NetworkContainerModeTests {
         #expect(ClientContainerService.lostGuestsError([], pod: "new") == nil)
     }
 
-    @Test("prune counts an --rm pod container removed with its last guest as removed")
-    func prunePodGoneWithGuest() async throws {
-        try await ClientContainerService.deleteForPrune(afterGuest: true) {
-            throw ContainerizationError(.notFound, message: "container not found")
-        }
-        await #expect(throws: ContainerizationError.self) {
-            try await ClientContainerService.deleteForPrune(afterGuest: false) {
-                throw ContainerizationError(.notFound, message: "container not found")
-            }
-        }
-    }
-
-    @Test("prune cleans up an --rm pod container removed with a guest it deleted, unless it deleted the pod too")
-    func prunePodNotCandidate() async throws {
-        let seed = "rm-pod-\(UUID().uuidString.prefix(8).lowercased())"
-        let pod = snapshot(seed)
-        let hexId = DockerContainerID.hexId(for: pod)
-        let guest = snapshot("g-\(seed)", joining: seed)
-        let snapshots = [guest.id: guest, pod.id: pod]
-        let client = StaticSnapshotClientMock(snapshot: nil)
-
-        await ContainerInfoCache.shared.set(hexId: hexId, nativeId: pod.id, image: "alpine", labels: [:])
-        await ContainerInfoCache.shared.markAutoRemove(hexId: hexId, nativeId: pod.id)
-        await ContainerPruneRoute.cleanUpPodsRemovedWithGuests(
-            deleted: [guest.id, pod.id], snapshots: snapshots, client: client, dnsServer: nil, broadcaster: nil)
-        #expect(await ContainerInfoCache.shared.get(id: hexId) != nil, "prune deleted the pod itself")
-
-        await ContainerPruneRoute.cleanUpPodsRemovedWithGuests(
-            deleted: [guest.id], snapshots: snapshots, client: client, dnsServer: nil, broadcaster: nil)
-        #expect(await ContainerInfoCache.shared.get(id: hexId) == nil)
-        #expect(await !ContainerInfoCache.shared.consumeAutoRemove(id: hexId))
-    }
-
-    @Test("an --rm pod renamed while kept for its guests is found by its Docker id, not cleaned up")
+    @Test("an --rm container that was renamed is found by its Docker id")
     func autoRemoveProbeFollowsRename() {
         let seed = "rm-pod-\(UUID().uuidString.prefix(8).lowercased())"
         let pod = snapshot(seed, labels: [DockerContainerID.idSeedLabel: seed])
         let hexId = DockerContainerID.hexId(for: pod)
         let renamed = snapshot("\(seed)-2", labels: [DockerContainerID.idSeedLabel: seed])
         let guest = snapshot("g-\(seed)", joining: "\(seed)-2")
-        #expect(AutoRemoveGuestProbe.state(seed, hexId: hexId, in: [renamed, guest]) == .present(stopped: true, guests: true))
+        #expect(AutoRemoveGuestProbe.state(seed, hexId: hexId, in: [renamed, guest]) == .present)
         // A new container under the old name is not it.
         let newcomer = snapshot(seed, labels: [DockerContainerID.idSeedLabel: "other-\(seed)"])
         #expect(AutoRemoveGuestProbe.state(seed, hexId: hexId, in: [newcomer]) == .replaced)
         #expect(AutoRemoveGuestProbe.state(seed, hexId: hexId, in: []) == .gone)
-    }
-
-    @Test("an --rm container kept for guests that stay stopped is polled less and less often")
-    func autoRemoveKeptPollsBackOff() async throws {
-        let id = "rm-pod-\(UUID().uuidString)"
-        let probes = CallCounter()
-        let removed = Flag()
-        await ContainerInfoCache.shared.set(hexId: id, nativeId: id, image: "alpine", labels: [:])
-        await ContainerAutoRemoveCleanup.perform(
-            hexId: id, nativeId: id, fallbackImage: "alpine", fallbackLabels: [:], dnsServer: nil, broadcaster: nil,
-            removeVolumes: { _ in },
-            state: { _, _ in
-                await probes.increment()
-                return await removed.value ? .gone : .present(stopped: true, guests: true)
-            },
-            pollInterval: .milliseconds(10), maxPollInterval: .milliseconds(80))
-        try await Task.sleep(for: .seconds(1))
-        // About 100 probes at a steady 10 ms; backing off to 80 ms leaves fewer than 25.
-        #expect(await probes.value < 25)
-        await removed.set()
-        #expect(try await pollUntil(timeoutSeconds: 30) { await ContainerInfoCache.shared.get(id: id) == nil })
-    }
-
-    @Test("an --rm container that runs again before it is seen stopped gets its mark back")
-    func autoRemoveRunsAgainUnseen() async throws {
-        let id = "rm-pod-\(UUID().uuidString)"
-        let probe = StateProbe(Array(repeating: .present(stopped: false, guests: true), count: 4))
-        await ContainerAutoRemoveCleanup.perform(
-            hexId: id, nativeId: id, fallbackImage: "alpine", fallbackLabels: [:], dnsServer: nil, broadcaster: nil,
-            removeVolumes: { _ in }, state: { _, _ in await probe.next() }, pollInterval: .milliseconds(10), leftAfter: 3)
-        #expect(try await pollUntil(timeoutSeconds: 30) { await ContainerInfoCache.shared.consumeAutoRemove(id: id) })
     }
 
     @Test("an --rm container whose name a new one took drops only its own DNS names")
@@ -449,132 +465,11 @@ struct NetworkContainerModeTests {
         await ContainerInfoCache.shared.set(hexId: "old-\(id)", nativeId: id, image: "alpine", labels: [:], ip: "10.0.0.9")
         await ContainerAutoRemoveCleanup.perform(
             hexId: "old-\(id)", nativeId: id, fallbackImage: "alpine", fallbackLabels: [:], dnsServer: dnsServer, broadcaster: nil,
-            removeVolumes: { _ in }, state: { _, _ in .replaced })
+            removeVolumes: { _, _ in }, containers: { [snapshot(id, labels: [DockerContainerID.idSeedLabel: "new-\(id)"])] })
         #expect(dnsServer.listEntries()[id] == nil)
         #expect(dnsServer.listEntries()["alias-\(id)"] != nil, "the new one's")
         #expect(ConnectedNetworkAliases.shared.owner(nativeId: id) == "10.0.0.10")
         ConnectedNetworkAliases.shared.forget(nativeId: id)
-    }
-
-    @Test("an --rm container kept for its guests drops its DNS names at once")
-    func autoRemoveKeptDropsNames() async throws {
-        let id = "rm-pod-\(UUID().uuidString.lowercased())"
-        let dnsServer = SocktainerDNSServer()
-        dnsServer.register(hostname: id, ip: "10.0.0.9")
-        #expect(dnsServer.listEntries()[id] != nil)
-        _ = ConnectedNetworkAliases.shared.set(nativeId: id, network: "n", aliases: ["db"])
-        await ContainerInfoCache.shared.set(hexId: id, nativeId: id, image: "alpine", labels: [:], ip: "10.0.0.9")
-        let removed = Flag()
-        await ContainerAutoRemoveCleanup.perform(
-            hexId: id, nativeId: id, fallbackImage: "alpine", fallbackLabels: [:], dnsServer: dnsServer, broadcaster: nil,
-            removeVolumes: { _ in }, state: { _, _ in await removed.value ? .gone : .present(stopped: true, guests: true) },
-            pollInterval: .milliseconds(10))
-        #expect(dnsServer.listEntries()[id] == nil)
-        #expect(ConnectedNetworkAliases.shared.all(nativeId: id) == ["db"], "kept for a next run")
-        #expect(await ContainerInfoCache.shared.get(id: id) != nil, "the rest waits for container to remove it")
-        // Another container gets its address and name; removing this one later leaves those.
-        dnsServer.register(hostname: id, ip: "10.0.0.9")
-        await removed.set()
-        #expect(try await pollUntil(timeoutSeconds: 30) { await ContainerInfoCache.shared.get(id: id) == nil })
-        #expect(dnsServer.listEntries()[id] != nil)
-        #expect(ConnectedNetworkAliases.shared.all(nativeId: id).isEmpty)
-    }
-
-    @Test(
-        "an --rm container kept for its guests that runs again, or is left, keeps its mark",
-        arguments: [AutoRemoveGuestProbe.State.present(stopped: false, guests: true), .present(stopped: true, guests: false)])
-    func autoRemoveKeptThenRunning(state: AutoRemoveGuestProbe.State) async throws {
-        let id = "rm-pod-\(UUID().uuidString)"
-        let probe = StateProbe([.present(stopped: true, guests: true), .present(stopped: true, guests: true), state, state, state])
-        let removed = Flag()
-        await ContainerInfoCache.shared.set(hexId: id, nativeId: id, image: "alpine", labels: [:])
-        await ContainerAutoRemoveCleanup.perform(
-            hexId: id, nativeId: id, fallbackImage: "alpine", fallbackLabels: [:], dnsServer: nil, broadcaster: nil,
-            removeVolumes: { _ in await removed.set() }, state: { _, _ in await probe.next() }, pollInterval: .milliseconds(10),
-            leftAfter: 3)
-        #expect(try await pollUntil(timeoutSeconds: 30) { await ContainerInfoCache.shared.consumeAutoRemove(id: id) })
-        #expect(await removed.value == false)
-        #expect(await ContainerInfoCache.shared.get(id: id) != nil)
-        await ContainerInfoCache.shared.remove(id: id)
-    }
-
-    @Test("removing the last guest of an --rm container that container removes with it cleans that one up")
-    func deleteLastGuestOfAutoRemovePod() async throws {
-        let pod = snapshot("rm-pod-\(UUID().uuidString)")
-        let client = NetworkContainerClient([pod, snapshot("guest", joining: pod.id)], reapsPod: true)
-        let broadcaster = EventBroadcaster()
-        // Marked under the name it was created with, before a rename.
-        await ContainerInfoCache.shared.markAutoRemove(hexId: DockerContainerID.hexId(for: pod), nativeId: "created-as-\(pod.id)")
-        try await withRoutes({ try $0.register(collection: ContainerDeleteRoute(client: client)) }, broadcaster: broadcaster) { app in
-            try await app.testing().test(.DELETE, "/v1.51/containers/guest") { res async in
-                #expect(res.status == .noContent)
-            }
-        }
-        #expect(await broadcaster.emittedRecently(id: DockerContainerID.hexId(for: pod), action: "destroy", within: 60))
-        #expect(await ContainerInfoCache.shared.consumeAutoRemove(id: DockerContainerID.hexId(for: pod)) == false)
-    }
-
-    @Test("an --rm container that never ran is cleaned up with its last guest without its in-memory mark")
-    func deleteLastGuestOfRecordedAutoRemovePod() async throws {
-        let pod = snapshot("rm-pod-\(UUID().uuidString)")
-        let client = NetworkContainerClient([pod, snapshot("guest", joining: pod.id)], reapsPod: true)
-        let broadcaster = EventBroadcaster()
-        try await PreStartInjectionStore.shared.rememberCreateOptions(containerId: pod.id, autoRemove: true)
-        try await withRoutes({ try $0.register(collection: ContainerDeleteRoute(client: client)) }, broadcaster: broadcaster) { app in
-            try await app.testing().test(.DELETE, "/v1.51/containers/guest") { res async in
-                #expect(res.status == .noContent)
-            }
-        }
-        #expect(await broadcaster.emittedRecently(id: DockerContainerID.hexId(for: pod), action: "destroy", within: 60))
-        #expect(await PreStartInjectionStore.shared.createOptions(containerId: pod.id).autoRemove == false)
-    }
-
-    @Test("an --rm guest that failed to start is removed with the --rm container that goes with it")
-    func failedStartOfLastGuest() async throws {
-        let pod = snapshot("rm-pod-\(UUID().uuidString)")
-        let guest = snapshot("guest-\(UUID().uuidString)", joining: pod.id)
-        let client = NetworkContainerClient([pod, guest], reapsPod: true)
-        let broadcaster = EventBroadcaster()
-        await ContainerInfoCache.shared.markAutoRemove(hexId: DockerContainerID.hexId(for: pod), nativeId: pod.id)
-        await ContainerInfoCache.shared.markAutoRemove(hexId: DockerContainerID.hexId(for: guest), nativeId: guest.id)
-        try await withRoutes({ _ in }, broadcaster: broadcaster) { app in
-            let req = Request(application: app, on: app.eventLoopGroup.next())
-            await ContainerStartRoute.handleFailedStart(
-                container: guest, codeGeneration: await ContainerExitCodeStore.shared.currentGeneration(id: guest.id), client: client, req: req)
-        }
-        #expect(await broadcaster.emittedRecently(id: DockerContainerID.hexId(for: guest), action: "destroy", within: 60))
-        #expect(await broadcaster.emittedRecently(id: DockerContainerID.hexId(for: pod), action: "destroy", within: 60))
-        await ContainerExitCodeStore.shared.remove(id: guest.id)
-    }
-
-    @Test("the last guest of an --rm container can't be rebuilt: container would remove that one with it")
-    func autoRemovedPod() async {
-        let pod = snapshot("pod")
-        let guest = snapshot("g1", joining: "pod")
-        let all = [pod, guest]
-        #expect(await ClientContainerService.autoRemovedPod(with: guest, in: all) { _ in true } == "pod")
-        #expect(await ClientContainerService.autoRemovedPod(with: guest, in: all) { _ in false } == nil)
-        #expect(await ClientContainerService.autoRemovedPod(with: guest, in: all + [snapshot("g2", joining: "pod")]) { _ in true } == nil)
-        // One running may exit before the guest is deleted.
-        for status in [RuntimeStatus.running, .paused] {
-            #expect(await ClientContainerService.autoRemovedPod(with: guest, in: [snapshot("pod", status: status), guest]) { _ in true } == "pod")
-        }
-        #expect(await ClientContainerService.autoRemovedPod(with: pod, in: all) { _ in true } == nil)
-    }
-
-    @Test("an --rm container that ran is left to its exit observer, though its recorded option says --rm")
-    func ranPodLeftToObserver() async throws {
-        let pod = snapshot("rm-pod-\(UUID().uuidString)", status: .running)
-        let client = NetworkContainerClient([pod, snapshot("guest", joining: pod.id)], reapsPod: true)
-        let broadcaster = EventBroadcaster()
-        try await PreStartInjectionStore.shared.rememberCreateOptions(containerId: pod.id, autoRemove: true)
-        try await withRoutes({ try $0.register(collection: ContainerDeleteRoute(client: client)) }, broadcaster: broadcaster) { app in
-            try await app.testing().test(.DELETE, "/v1.51/containers/guest") { res async in
-                #expect(res.status == .noContent)
-            }
-        }
-        #expect(await broadcaster.emittedRecently(id: DockerContainerID.hexId(for: pod), action: "destroy", within: 60) == false)
-        try await PreStartInjectionStore.shared.clear(containerId: pod.id)
     }
 
     @Test("a mark left under a name by a container gone another way isn't a new one's")
@@ -589,7 +484,7 @@ struct NetworkContainerModeTests {
     func probeByDockerId() {
         let pod = snapshot("pod")
         let hexId = DockerContainerID.hexId(for: pod)
-        #expect(AutoRemoveGuestProbe.state("pod", hexId: hexId, in: [pod, snapshot("g", joining: "pod")]) == .present(stopped: true, guests: true))
+        #expect(AutoRemoveGuestProbe.state("pod", hexId: hexId, in: [pod, snapshot("g", joining: "pod")]) == .present)
         let reused = snapshot("pod", labels: [DockerContainerID.idSeedLabel: "other"])
         #expect(AutoRemoveGuestProbe.state("pod", hexId: hexId, in: [reused]) == .replaced)
         #expect(AutoRemoveGuestProbe.state("pod", hexId: hexId, in: []) == .gone)
@@ -613,24 +508,6 @@ struct NetworkContainerModeTests {
         #expect(await ContainerInfoCache.shared.consumeAutoRemove(id: "old-hex-\(name)"))
         #expect(await ContainerInfoCache.shared.consumeAutoRemove(id: name))
         await ContainerInfoCache.shared.remove(id: name)
-    }
-
-    @Test("removing the last guest of an --rm container leaves a new one under its name alone")
-    func deleteLastGuestNameReused() async throws {
-        let pod = snapshot("rm-pod-\(UUID().uuidString)")
-        let reused = snapshot(pod.id, labels: [DockerContainerID.idSeedLabel: "new"])
-        let client = NetworkContainerClient([pod, snapshot("guest", joining: pod.id)], reapsPod: true, replacement: reused)
-        let broadcaster = EventBroadcaster()
-        try await PreStartInjectionStore.shared.rememberCreateOptions(containerId: pod.id, autoRemove: true)
-        await ContainerInfoCache.shared.markAutoRemove(hexId: DockerContainerID.hexId(for: pod), nativeId: pod.id)
-        try await withRoutes({ try $0.register(collection: ContainerDeleteRoute(client: client)) }, broadcaster: broadcaster) { app in
-            try await app.testing().test(.DELETE, "/v1.51/containers/guest") { res async in
-                #expect(res.status == .noContent)
-            }
-        }
-        #expect(await broadcaster.emittedRecently(id: DockerContainerID.hexId(for: pod), action: "destroy", within: 60))
-        #expect(await PreStartInjectionStore.shared.createOptions(containerId: pod.id).autoRemove, "the new one's record")
-        try await PreStartInjectionStore.shared.clear(containerId: pod.id)
     }
 
     @Test("stopping a container that waits to restart cancels the restart")
@@ -794,11 +671,25 @@ private func snapshot(
     return snapshot
 }
 
-private actor StateProbe {
-    private var states: [AutoRemoveGuestProbe.State]
-    init(_ states: [AutoRemoveGuestProbe.State]) { self.states = states }
-    var remaining: Int { states.count }
-    func next() -> AutoRemoveGuestProbe.State { states.isEmpty ? .gone : states.removeFirst() }
+private actor ReferredNetworkClient: ClientNetworkProtocol {
+    private let referring: [String: [String]]
+    private(set) var deleted: [String] = []
+    init(referring: [String: [String]]) { self.referring = referring }
+
+    func list(filters: String?, logger: Logger) async throws -> [RESTNetworkSummary] { ["used", "free"].map(summary) }
+    func getNetwork(id: String, logger: Logger) async throws -> RESTNetworkSummary? { summary(id) }
+    func delete(id: String, logger: Logger) async throws { deleted.append(id) }
+    func referringContainers(network: String) async throws -> [String] { referring[network] ?? [] }
+    func create(name: String, labels: [String: String], ipv4Subnet: String?, mode: NetworkMode, logger: Logger) async throws -> RESTNetworkCreate {
+        RESTNetworkCreate(Id: name, Warning: "")
+    }
+    private nonisolated func summary(_ name: String) -> RESTNetworkSummary {
+        RESTNetworkSummary(
+            Name: name, Id: name, Created: "", Scope: "local", Driver: "nat",
+            EnableIPv4: true, EnableIPv6: false, Internal: false, Attachable: false, Ingress: false,
+            IPAM: NetworkIPAM(Driver: "", Config: []), Options: [:], Containers: nil,
+            ConfigFrom: nil, Labels: [:], Subnet: nil, Gateway: nil)
+    }
 }
 
 private actor Flag {
@@ -833,17 +724,10 @@ private actor FlakyStartClient: ClientContainerProtocol {
 /// Containers by native id; records lifecycle calls that change them.
 private actor NetworkContainerClient: ClientContainerProtocol {
     private var containers: [ContainerSnapshot]
-    /// container removes an `--rm` pod with its last guest.
-    private let reapsPod: Bool
     private(set) var calls: [String] = []
 
-    /// Created under the reaped pod's name right after.
-    private let replacement: ContainerSnapshot?
-
-    init(_ containers: [ContainerSnapshot], reapsPod: Bool = false, replacement: ContainerSnapshot? = nil) {
+    init(_ containers: [ContainerSnapshot]) {
         self.containers = containers
-        self.reapsPod = reapsPod
-        self.replacement = replacement
     }
 
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { containers }
@@ -853,20 +737,9 @@ private actor NetworkContainerClient: ClientContainerProtocol {
     func stop(id: String, signal: String?, timeout: Int?) async throws { calls.append("stop \(id)") }
     func restart(id: String, signal: String?, timeout: Int?) async throws { calls.append("restart \(id)") }
     func kill(id: String, signal: String?) async throws { calls.append("kill \(id)") }
-    /// container refuses to delete a container others share the network of.
     func delete(id: String) async throws {
-        let guests = containers.filter { $0.configuration.networkContainer == id }.map(\.id)
-        guard guests.isEmpty else {
-            throw ClientContainerError.conflict(
-                id: id, reason: "container \(id) can not be deleted: containers \(guests.joined(separator: ", ")) share its network")
-        }
         calls.append("delete \(id)")
-        let pod = containers.first { $0.id == id }?.configuration.networkContainer
         containers.removeAll { $0.id == id }
-        if reapsPod, let pod, NetworkContainerMode.guests(of: pod, in: containers).isEmpty {
-            containers.removeAll { $0.id == pod }
-            if let replacement { containers.append(replacement) }
-        }
     }
     func pause(id: String) async throws {
         guard let container = try await getContainer(id: id) else { throw ClientContainerError.notFound(id: id) }
