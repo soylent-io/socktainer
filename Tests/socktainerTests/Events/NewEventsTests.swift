@@ -512,6 +512,7 @@ private struct StubNetworkClient: ClientNetworkProtocol {
         RESTNetworkCreate(Id: "net-abc123", Warning: "")
     }
     func delete(id: String, logger: Logger) async throws {}
+    func referringContainers(network: String) async throws -> [String] { [] }
 }
 
 private struct StubBuilderClient: ClientBuilderProtocol {

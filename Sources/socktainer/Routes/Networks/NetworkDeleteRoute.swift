@@ -21,6 +21,13 @@ struct NetworkDeleteRoute: RouteCollection {
             let summary = try? await client.getNetwork(id: id, logger: logger)
             let resolvedId = summary?.Id ?? id
 
+            // Checked first: containers in a VM on the network need the sidecar.
+            let referring = try await client.referringContainers(network: resolvedId)
+            guard referring.isEmpty else {
+                let endpoints = referring.map { "name:\"\($0)\"" }.joined(separator: ", ")
+                throw Abort(.forbidden, reason: "error while removing network: network \(summary?.Name ?? id) has active endpoints (\(endpoints))")
+            }
+
             // Remove the DNS forwarder sidecar BEFORE deleting the network —
             // the network can't be deleted while the DNS container is still attached.
             if let dnsManager = req.application.storage[NetworkDNSManagerKey.self] {
@@ -34,6 +41,8 @@ struct NetworkDeleteRoute: RouteCollection {
                         attributes: ["name": summary?.Name ?? id, "type": summary?.Driver ?? "nat"]))
             }
             return Response(status: .noContent)
+        } catch let abort as Abort {
+            throw abort
         } catch {
             if error.localizedDescription.contains("not found") {
                 throw Abort(.notFound, reason: "Network not found")

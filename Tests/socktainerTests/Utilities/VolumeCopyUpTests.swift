@@ -322,6 +322,62 @@ final class VolumeCopyUpTests {
         }
     }
 
+    /// When a rebuild takes the container out, relative to the copy-up.
+    enum RebuildTime: CaseIterable { case beforeCreate, beforeCopyUp, duringCopyUp }
+
+    @Test("a container taken out for a rebuild gets its copy-up once it is back", .timeLimit(.minutes(1)), arguments: RebuildTime.allCases)
+    func copyUpAfterRebuild(time: RebuildTime) async throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        let container = try fixture.makeContainerWithRootfs()
+        try fixture.makeVolume()
+        let logger = logger
+        let rebuilding = RebuildingContainers()
+        let takeOut: @Sendable () async throws -> Void = {
+            await rebuilding.insert([container.id])
+            try fixture.deleteContainer(container.id)
+        }
+        if time == .beforeCreate { try await takeOut() }
+        let (copying, copy) = AsyncStream.makeStream(of: Void.self)
+        let resume = DispatchSemaphore(value: 0)
+        let copies = OSAllocatedUnfairLock(initialState: 0)
+
+        async let create: Void = ContainerCreateRoute.populateEmptyVolumes(
+            [(source: fixture.volume.path, destination: "/data", copyData: true)],
+            for: container, appSupportPath: fixture.directory, logger: logger, rebuilding: rebuilding,
+            listContainers: {
+                if time == .beforeCopyUp { try await takeOut() }
+                return []
+            },
+            copyUp: { candidates, rootfs, logger in
+                let isFirst = copies.withLock {
+                    $0 += 1
+                    return $0 == 1
+                }
+                if time == .duringCopyUp, isFirst {
+                    // Fails, as it does when the rootfs goes away under it.
+                    copy.finish()
+                    resume.wait()
+                    return
+                }
+                ContainerCreateRoute.copyUpBlocking(candidates, fromRootfs: rootfs, logger: logger)
+            })
+        if time == .duringCopyUp {
+            for await _ in copying {}
+            try await takeOut()
+            resume.signal()
+        }
+        while await !rebuilding.hasWaiters { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(VolumeCopyUp.isEmpty(volumeImagePath: fixture.volume.path))
+        try fixture.registerRootfs(fixture.rootfs, forContainer: container.id)
+        await rebuilding.remove([container.id])
+        await create
+
+        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(fixture.volume.path))
+        #expect(try reader.readFile(at: FilePath("/PG_VERSION")) == Data("17\n".utf8))
+        #expect(copies.withLock { $0 } == (time == .duringCopyUp ? 2 : 1))
+    }
+
     @Test("a create without copy-up candidates never schedules copy-up work")
     func skipsCopyUpWithoutCandidates() async throws {
         let fixture = CopyUpFixture()
@@ -699,7 +755,8 @@ private struct CopyUpFixture {
     }
 
     func makeVolumeUser(status: RuntimeStatus) throws -> ContainerSnapshot {
-        var user = try makeContainerSnapshot(nativeId: "user", networks: [], labels: [:], status: status)
+        // Its own name: tests running in parallel share the gate, which knows the starting ones by id.
+        var user = try makeContainerSnapshot(nativeId: "user-\(directory.lastPathComponent)", networks: [], labels: [:], status: status)
         user.configuration.mounts = [.volume(name: "data", format: "ext4", source: volume.path, destination: "/mnt", options: [])]
         return user
     }
@@ -757,7 +814,7 @@ private struct CopyUpFixture {
     }
 
     /// Mirrors the file Apple Container writes at create time to say where the image's filesystem is.
-    private func registerRootfs(_ rootfs: URL, forContainer containerId: String) throws {
+    func registerRootfs(_ rootfs: URL, forContainer containerId: String) throws {
         let containerDirectory = directory.appendingPathComponent("containers/\(containerId)")
         try FileManager.default.createDirectory(at: containerDirectory, withIntermediateDirectories: true)
         let configuration = ["containerRootFilesystem": ["source": rootfs.path]]

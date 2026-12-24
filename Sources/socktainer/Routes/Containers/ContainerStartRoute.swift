@@ -562,7 +562,6 @@ extension ContainerStartRoute {
         let marked = await ContainerInfoCache.shared.consumeAutoRemove(id: markId, nativeId: container.id) == hexId
         let recorded = claim == .claimed
         guard marked || recorded else { return true }
-        let pod = await ContainerDeleteRoute.autoRemovedPodCandidate(of: container, client: client)
         do {
             // By its Docker ID: another container may have the name by now.
             try await client.delete(id: hexId)
@@ -591,9 +590,6 @@ extension ContainerStartRoute {
             dnsServer: dnsServer,
             broadcaster: broadcaster
         )
-        if let pod {
-            await ContainerDeleteRoute.cleanUpAutoRemovedPod(pod, client: client, dnsServer: dnsServer, broadcaster: broadcaster)
-        }
         return true
     }
 
