@@ -26,3 +26,13 @@ struct OCILayoutManifest: Codable {
     let config: OCILayoutDescriptor
     let layers: [OCILayoutDescriptor]
 }
+
+extension OCILayoutManifest {
+    /// buildkitd writes `"layers": null` for an image without layers.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        config = try container.decode(OCILayoutDescriptor.self, forKey: .config)
+        layers = try container.decodeNil(forKey: .layers) ? [] : container.decode([OCILayoutDescriptor].self, forKey: .layers)
+    }
+}

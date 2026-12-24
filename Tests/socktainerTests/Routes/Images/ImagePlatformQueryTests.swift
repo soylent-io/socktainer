@@ -96,6 +96,17 @@ struct ImagePlatformQueryRouteTests {
         }
     }
 
+    @Test("Save refuses repeated platforms, as moby does")
+    func saveRejectsRepeatedPlatform() async throws {
+        let platforms = ["amd64", "arm64"].map { "platform=" + percentEncoded(#"{"os":"linux","architecture":"\#($0)"}"#) }
+        try await withImageRoutesApp { app in
+            try await app.testing().test(.GET, "/v1.51/images/alpine/get?\(platforms.joined(separator: "&"))") { res async in
+                #expect(res.status == .badRequest)
+                #expect(res.body.string.contains("multiple platform parameters not supported"), "\(res.body.string)")
+            }
+        }
+    }
+
     @Test("A JSON platform with a comma survives query decoding")
     func validJSONPlatform() async throws {
         try await withImageRoutesApp { app in
