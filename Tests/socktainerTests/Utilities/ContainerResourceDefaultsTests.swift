@@ -1,6 +1,7 @@
 import ContainerPersistence
 import Foundation
 import Logging
+import SystemPackage
 import Testing
 
 @testable import socktainer
@@ -124,5 +125,31 @@ struct ContainerResourceDefaultsTests {
             try? await Task.sleep(for: .milliseconds(1))
         }
         Issue.record("condition not met in time")
+    }
+
+    @Test(
+        "memoryReclaim is report unless a file sets it",
+        arguments: [
+            ([nil, nil], "report"),
+            (["[container]\ncpus = 6\n", nil], "report"),
+            (["[container]\nmemoryReclaim = \"off\"\n", nil], "off"),
+            (["[container]\nmemoryReclaim = \"balloon\"\n", "[container]\nmemoryReclaim = \"off\"\n"], "balloon"),
+            (["[container]\ncpus = 6\n", "[container]\nmemoryReclaim = \"off\"\n"], "off"),
+        ] as [([String?], String)])
+    func memoryReclaimDefault(files: [String?], expected: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var paths: [FilePath] = []
+        for (index, content) in files.enumerated() {
+            let file = directory.appendingPathComponent("\(index).toml")
+            try content?.write(to: file, atomically: true, encoding: .utf8)
+            paths.append(FilePath(file.path))
+        }
+
+        let config = try await ContainerResourceDefaults.load(files: paths)
+
+        #expect(config.memoryReclaim == expected)
+        #expect(config.cpus == (files[0]?.contains("cpus") == true ? 6 : ContainerPersistence.ContainerConfig.defaultCPUs))
     }
 }

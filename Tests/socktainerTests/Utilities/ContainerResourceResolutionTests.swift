@@ -86,4 +86,18 @@ struct ContainerResourceResolutionTests {
         #expect(ContainerResourceResolution.memoryInBytes(requested: nil, configured: nil) == nil)
         #expect(ContainerResourceResolution.cpus(requestedNanoCpus: nil, configured: nil) == nil)
     }
+
+    @Test("memoryReclaim follows the configured [container] mode", arguments: ["off", "balloon", "report"])
+    func memoryReclaimUsesConfiguredMode(mode: String) throws {
+        let resolved = try ContainerResourceResolution.memoryReclaim(configured: .init(memoryReclaim: mode))
+        #expect(resolved.rawValue == mode)
+    }
+
+    @Test("memoryReclaim is off when the block can't be read, and an unknown mode throws")
+    func memoryReclaimUnreadableAndInvalid() throws {
+        #expect(try ContainerResourceResolution.memoryReclaim(configured: nil) == .off)
+        #expect(throws: (any Error).self) {
+            try ContainerResourceResolution.memoryReclaim(configured: .init(memoryReclaim: "always"))
+        }
+    }
 }

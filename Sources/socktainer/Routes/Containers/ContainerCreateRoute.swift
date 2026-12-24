@@ -841,17 +841,10 @@ extension ContainerCreateRoute {
                 // ~/.config/container/config.toml applies to containers created through the
                 // Docker API too (see ContainerResourceDefaults). Without this they were
                 // always sized 4 CPUs / 1 GiB.
-                //
-                // Only loaded when at least one limit is missing: the first load pings the
-                // daemon with a 10s timeout, and a create that specifies both limits would
-                // otherwise wait on a configuration read whose result it never uses.
+                // `memoryReclaim` has no Docker field, so every create needs the block.
                 let requestedMemory = body.HostConfig?.Memory
                 let requestedNanoCpus = body.HostConfig?.NanoCpus
-                let needsConfiguredDefaults = !((requestedMemory ?? 0) > 0 && (requestedNanoCpus ?? 0) > 0)
-                let configuredDefaults =
-                    needsConfiguredDefaults
-                    ? await ContainerResourceDefaults.shared.current(logger: req.logger)
-                    : nil
+                let configuredDefaults = await ContainerResourceDefaults.shared.current(logger: req.logger)
 
                 if let memoryBytes = ContainerResourceResolution.memoryInBytes(
                     requested: requestedMemory,
@@ -865,6 +858,15 @@ extension ContainerCreateRoute {
                     configured: configuredDefaults
                 ) {
                     containerConfiguration.resources.cpus = cpus
+                }
+
+                // The VM's owner decides for the containers that join it.
+                if networkJoin == nil {
+                    do {
+                        containerConfiguration.memoryReclaim = try ContainerResourceResolution.memoryReclaim(configured: configuredDefaults)
+                    } catch {
+                        req.logger.warning("Memory reclaim is off for \(id): \(error)")
+                    }
                 }
 
                 do {
