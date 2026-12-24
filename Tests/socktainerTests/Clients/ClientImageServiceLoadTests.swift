@@ -202,6 +202,18 @@ struct ClientImageServiceLoadTests {
         #expect(try await fixture.loadIntoEmptyStore(saved) == [reference])
     }
 
+    /// `FROM scratch` with only metadata: buildkitd writes null for both lists.
+    @Test("save of an image without layers loads back")
+    func savesImageWithoutLayers() async throws {
+        let fixture = try ImageTarballFixture()
+        defer { fixture.cleanUp() }
+        let reference = try await fixture.storeImageWithoutLayers()
+
+        let saved = try await fixture.saveTarball(references: [reference])
+
+        #expect(try await fixture.loadIntoEmptyStore(saved) == [reference])
+    }
+
     @Test("save of several stored platforms puts the host's last, which a load keeps", arguments: [true, false])
     func savesHostPlatformLast(listed: Bool) async throws {
         let fixture = try ImageTarballFixture()
@@ -356,6 +368,18 @@ private struct ImageTarballFixture {
         let absent = manifestWithoutBlobs(arch: "amd64")
         let index = try writeBlob(JSONEncoder().encode(Index(mediaType: MediaTypes.dockerManifestList, manifests: [manifest, absent])))
         return try await storeImage(index: Descriptor(mediaType: MediaTypes.dockerManifestList, digest: index.digest, size: index.size))
+    }
+
+    func storeImageWithoutLayers() async throws -> String {
+        let config = try writeBlob(
+            Data(#"{"architecture":"arm64","os":"linux","config":{},"rootfs":{"type":"layers","diff_ids":null}}"#.utf8))
+        let manifest = try writeBlob(
+            Data(
+                #"{"schemaVersion":2,"mediaType":"\#(MediaTypes.imageManifest)","config":{"mediaType":"\#(MediaTypes.imageConfig)","digest":"\#(config.digest)","size":\#(config.size)},"layers":null}"#
+                    .utf8))
+        let descriptor = Descriptor(
+            mediaType: MediaTypes.imageManifest, digest: manifest.digest, size: manifest.size, platform: Platform(arch: "arm64", os: "linux"))
+        return try await storeImage(index: descriptor)
     }
 
     /// Not through the service, whose pruner drops manifests without blobs from the index.
