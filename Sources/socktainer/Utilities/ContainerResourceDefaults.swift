@@ -1,7 +1,10 @@
 import ContainerAPIClient
 import ContainerPersistence
+import ContainerResource
+import Foundation
 import Logging
 import SystemPackage
+import TOML
 
 /// Supplies the `[container]` defaults from Apple Container's own configuration.
 ///
@@ -77,7 +80,7 @@ actor ContainerResourceDefaults {
                 return config
             } catch {
                 logger.warning(
-                    "could not read Apple Container's [container] configuration (\(error)); containers created without explicit limits keep the built-in defaults"
+                    "could not read Apple Container's [container] configuration (\(error)); containers created now keep the built-in defaults where they set no limits, with memory reclaim off"
                 )
                 return nil
             }
@@ -89,13 +92,30 @@ actor ContainerResourceDefaults {
         let health = try await ClientHealthCheck.ping(timeout: .seconds(10))
         let appRoot = FilePath(health.appRoot.path(percentEncoded: false))
         let installRoot = FilePath(health.installRoot.path(percentEncoded: false))
-        let config: ContainerSystemConfig = try await ConfigurationLoader.load(
-            configurationFiles: [
-                ConfigurationLoader.configurationFile(in: appRoot, of: .appRoot),
-                ConfigurationLoader.configurationFile(in: installRoot, of: .installRoot),
-            ]
-        )
-        return config.container
+        return try await load(files: [
+            ConfigurationLoader.configurationFile(in: appRoot, of: .appRoot),
+            ConfigurationLoader.configurationFile(in: installRoot, of: .installRoot),
+        ])
+    }
+
+    /// `memoryReclaim` is `report` when no file sets it; container's own default is `off`, and
+    /// its decoded configuration doesn't tell that from a set one.
+    static func load(files: [FilePath]) async throws -> ContainerPersistence.ContainerConfig {
+        let config: ContainerSystemConfig = try await ConfigurationLoader.load(configurationFiles: files)
+        let container = config.container
+        guard !files.contains(where: setsMemoryReclaim) else { return container }
+        return .init(
+            cpus: container.cpus, memory: container.memory, dns: container.dns,
+            memoryReclaim: ContainerResourceResolution.defaultMemoryReclaim.rawValue)
+    }
+
+    private static func setsMemoryReclaim(_ file: FilePath) -> Bool {
+        struct Root: Decodable {
+            struct Container: Decodable { let memoryReclaim: String? }
+            let container: Container?
+        }
+        guard let data = FileManager.default.contents(atPath: file.string) else { return false }
+        return (try? TOMLDecoder().decode(Root.self, from: data))?.container?.memoryReclaim != nil
     }
 }
 
@@ -127,5 +147,15 @@ enum ContainerResourceResolution {
             return max(1, requestedNanoCpus / 1_000_000_000)
         }
         return configured?.cpus
+    }
+
+    /// The guest reports the memory it frees; where the host can't do that, container sets the
+    /// VM's balloon target while the container is idle.
+    static let defaultMemoryReclaim = ContainerConfiguration.MemoryReclaim.report
+
+    /// The `[container] memoryReclaim` mode, off when the block can't be read: it may say so. An
+    /// invalid one throws, as in the `container` CLI.
+    static func memoryReclaim(configured: ContainerPersistence.ContainerConfig?) throws -> ContainerConfiguration.MemoryReclaim {
+        try configured.map { try Parser.memoryReclaim($0.memoryReclaim) } ?? .off
     }
 }
