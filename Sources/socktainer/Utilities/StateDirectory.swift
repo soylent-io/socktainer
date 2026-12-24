@@ -3,8 +3,9 @@ import Vapor
 
 /// Where socktainer keeps the state of its own it persists: restart-policy overrides and
 /// container lifecycle records (`RestartPolicyOverrideStore`), files staged for containers
-/// not started yet and their create options (`PreStartInjectionStore`), and the generated
-/// `/etc/hosts` files (`ExtraHostsFile`). By default, Apple Container's application support
+/// not started yet and their create options (`PreStartInjectionStore`), the generated
+/// `/etc/hosts` files (`ExtraHostsFile`), and the volumes left to remove
+/// (`HeldVolumeRemovals`). By default, Apple Container's application support
 /// directory, beside the containers they belong to. A second socktainer — a tool's private
 /// instance, say — needs a directory of its own: each instance rewrites these files whole
 /// from its own memory, so two sharing them would overwrite each other's records

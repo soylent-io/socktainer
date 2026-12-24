@@ -334,6 +334,7 @@ private final class FakeNetworkClient: ClientNetworkProtocol, @unchecked Sendabl
     }
 
     func delete(id: String, logger: Logger) async throws {}
+    func referringContainers(network: String) async throws -> [String] { [] }
 
     func create(name: String, labels: [String: String], ipv4Subnet: String?, mode: NetworkMode, logger: Logger) async throws -> RESTNetworkCreate {
         createCalls += 1

@@ -22,10 +22,11 @@ struct NetworkDeleteRoute: RouteCollection {
             let summary = try? await client.getNetwork(id: id, logger: logger)
             let resolvedId = summary?.Id ?? id
 
-            // A network with containers on it is refused before anything is torn down: removing
-            // its DNS forwarder first would leave those containers without name resolution.
-            if let summary, summary.Containers?.isEmpty == false {
-                throw Self.activeEndpoints(name: summary.Name, id: resolvedId)
+            // Checked first: containers in a VM on the network need the sidecar.
+            let referring = try await client.referringContainers(network: resolvedId)
+            guard referring.isEmpty else {
+                let endpoints = referring.map { "name:\"\($0)\"" }.joined(separator: ", ")
+                throw Self.activeEndpoints(name: summary?.Name ?? id, id: resolvedId, endpoints: endpoints)
             }
 
             // Remove the DNS forwarder sidecar BEFORE deleting the network —
@@ -47,8 +48,8 @@ struct NetworkDeleteRoute: RouteCollection {
     }
 
     /// moby's wording for a network that still has containers (403, not a daemon failure).
-    static func activeEndpoints(name: String, id: String) -> Abort {
-        Abort(.forbidden, reason: "error while removing network: network \(name) id \(id) has active endpoints")
+    static func activeEndpoints(name: String, id: String, endpoints: String? = nil) -> Abort {
+        Abort(.forbidden, reason: "error while removing network: network \(name) id \(id) has active endpoints" + (endpoints.map { " (\($0))" } ?? ""))
     }
 
     /// The Docker status for a failed deletion: 404 for a network that does not exist, 403 for

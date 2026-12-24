@@ -282,9 +282,9 @@ socket.
 ### State directory
 
 socktainer persists some state of its own: restart-policy overrides and container
-lifecycle records, files staged for containers not started yet, and the generated
-`/etc/hosts` files of containers created with `--add-host`. It keeps them in Apple
-Container's application support directory by default
+lifecycle records, files staged for containers not started yet, the generated
+`/etc/hosts` files of containers created with `--add-host`, and the anonymous volumes still
+to be removed. It keeps them in Apple Container's application support directory by default
 (`~/Library/Application Support/com.apple.container`). `--state-dir` (or
 `SOCKTAINER_STATE_DIR`, the flag winning) moves them to an absolute directory of your
 choosing, created owner-only (`0700`) when missing.
@@ -682,7 +682,7 @@ Ownership rules after a successful call:
 - `docker rename` works on **stopped** containers, whether or not they ran, and keeps the Docker ID; a running container returns `409 Conflict`. So does one being started, or with an attach waiting for its start; if socktainer can't see that client leave (output only with a TTY, or stdin without a connection upgrade), until its next start. So does one that ran after files were copied into it before its first start (`docker cp` to a created container, Compose `configs`/`secrets` with inline content): it mounts them under its old name.
 - `docker pause` / `docker unpause` freeze and thaw the container's VM. Commands that need the guest (`exec`, `top`, `cp`, …) return `409 Conflict` while it is paused.
 - `docker network connect` / `disconnect` cannot attach or detach a network: Virtualization.framework offers no NIC hotplug and Apple Container has no post-create attach API, so network membership is fixed at container create. They succeed without effect, except that connecting to a network the container is already on adds its `--alias` names to socktainer's DNS. Containers on user-created networks reach each other by name through that DNS, which covers the common Compose use.
-- `--network container:<name>` (Compose `network_mode: service:<name>`) runs the container in the other one's VM, sharing its network; `--network none` leaves only loopback. `--network host` has no equivalent and uses the `default` network.
+- `--network container:<name>` (Compose `network_mode: service:<name>`) runs the container in the other one's VM, sharing its network. The VM runs until the last of them stops, so the other one can stop or be removed first; until then its name stays taken and its anonymous volumes stay. `--network none` leaves only loopback. `--network host` has no equivalent and uses the `default` network.
 - **Static container IPs** (`--ip`, `--ip6`, Compose `ipv4_address`) work on user-defined networks, when set at create and inside the network's subnet.
 - `docker top` runs `ps` inside the container, so it needs `/bin/sh` there. Images without `ps` list `PID PPID CMD` read from `/proc`, and `ps_args` are ignored.
 - Not yet implemented (answers an explicit error instead of pretending): `docker diff`.

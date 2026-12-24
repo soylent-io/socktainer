@@ -795,11 +795,13 @@ extension ContainerCreateRoute {
 
                 // Never trust a client-supplied value: it names a directory socktainer deletes.
                 containerConfiguration.labels[ExtraHostsFile.label] = nil
-                // moby shares the joined container's /etc/hosts; the label stays with that one.
+                // moby shares the joined container's /etc/hosts. The label has it removed with the
+                // last container that mounts it.
                 if let hosts = networkJoin.flatMap({ ExtraHostsFile.mount(of: $0.configuration) }),
                     !resolvedMounts.contains(where: { $0.destination == ExtraHostsFile.guestPath })
                 {
                     resolvedMounts.append(hosts)
+                    containerConfiguration.labels[ExtraHostsFile.label] = ExtraHostsFile.labelValue(of: hosts)
                 }
 
                 containerConfiguration.mounts = resolvedMounts
@@ -876,7 +878,8 @@ extension ContainerCreateRoute {
                         // Withdrawn, not cleared: on a name already in use, the options and
                         // staged files under that name are the existing container's.
                         await PreStartInjectionStore.shared.withdraw(claim)
-                        ExtraHostsFile.remove(labels: containerConfiguration.labels)
+                        // One it shares is the joined container's.
+                        if networkJoin == nil { ExtraHostsFile.remove(labels: containerConfiguration.labels) }
                         throw error
                     }
                     await PreStartInjectionStore.shared.confirm(claim)
@@ -1233,28 +1236,42 @@ extension ContainerCreateRoute {
     /// the container exists, which is when the image's filesystem can be read, and
     /// always before it starts. Best-effort: a volume that cannot be prepared is
     /// left as it was rather than failing the creation.
-    /// A volume that another container may have attached is skipped.
+    /// A volume that another container may have attached is skipped. A container taken out for a
+    /// rebuild meanwhile, with one whose network it shares, gets its copy-up once it is back.
     static func populateEmptyVolumes(
         _ candidates: [CopyUpCandidate],
         for container: ContainerSnapshot,
         appSupportPath: URL = URL(fileURLWithPath: "\(NSHomeDirectory())/Library/Application Support/com.apple.container"),
         logger: Logger,
         queue: OperationQueue = VolumeCopyUp.copyUpQueue,
+        rebuilding: RebuildingContainers = .shared,
         listContainers: @Sendable () async throws -> [ContainerSnapshot] = { try await ContainerClient().list() },
         copyUp: @escaping @Sendable ([CopyUpCandidate], URL, Logger) -> Void = { copyUpBlocking($0, fromRootfs: $1, logger: $2) }
     ) async {
         let currentRootfs: @Sendable () -> URL? = {
             VolumeCopyUp.imageFilesystem(containerId: container.id, appSupportPath: appSupportPath)
         }
-        guard !candidates.isEmpty, let rootfs = currentRootfs() else { return }
+        guard !candidates.isEmpty else { return }
+        guard let rootfs = await rebuilding.outsideRebuild(of: container.id, { currentRootfs() }) else {
+            logger.warning("[volume-copyup] skipped for \(container.id): its root filesystem is missing")
+            return
+        }
         for candidate in candidates {
             // A volume with contents needs neither the wait nor the container list.
             guard await VolumeCopyUp.run(on: queue, { needsRebuild(candidate.source, copyData: candidate.copyData) }) else { continue }
-            await VolumeImageGate.shared.rebuild(candidate.source, logger: logger, listContainers: listContainers) {
-                await VolumeCopyUp.run(on: queue) {
-                    let wasDeletedOrReplaced = currentRootfs() != rootfs
-                    guard !wasDeletedOrReplaced else { return }
-                    copyUp([candidate], rootfs, logger)
+            await VolumeImageGate.shared.rebuild(
+                candidate.source, logger: logger, listContainers: listContainers,
+                listRetiredPods: { RetiredPod.all(appSupport: appSupportPath) }
+            ) {
+                let isCurrent = await rebuilding.outsideRebuild(of: container.id) {
+                    await VolumeCopyUp.run(on: queue) {
+                        guard currentRootfs() == rootfs else { return false }
+                        copyUp([candidate], rootfs, logger)
+                        return true
+                    }
+                }
+                if !isCurrent {
+                    logger.warning("[volume-copyup] \(candidate.destination) skipped: \(container.id) was deleted or replaced")
                 }
             }
         }

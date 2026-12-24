@@ -3,11 +3,11 @@ import Vapor
 struct NetworkPruneRoute: RouteCollection {
     let client: ClientNetworkProtocol
     func boot(routes: RoutesBuilder) throws {
-        try routes.registerVersionedRoute(.POST, pattern: "/networks/prune", use: NetworkPruneRoute.handler)
+        try routes.registerVersionedRoute(.POST, pattern: "/networks/prune", use: handler)
     }
 
-    static func handler(_ req: Request) async throws -> Response {
-        let networkClient = ClientNetworkService()
+    func handler(_ req: Request) async throws -> Response {
+        let networkClient = client
         let query = try req.query.decode(RESTNetworksListQuery.self)
         let filtersParam = query.filters
 
@@ -27,6 +27,12 @@ struct NetworkPruneRoute: RouteCollection {
                     continue
                 }
                 do {
+                    // Containers in a VM on the network need the sidecar.
+                    let referring = try await networkClient.referringContainers(network: network.Id)
+                    guard referring.isEmpty else {
+                        req.logger.info("Skipping network \(network.Id), used by \(referring.joined(separator: ", "))")
+                        continue
+                    }
                     // Clean up DNS forwarder sidecar before deleting the network
                     if let dnsManager = req.application.storage[NetworkDNSManagerKey.self] {
                         await dnsManager.cleanupDNSContainer(networkId: network.Id)

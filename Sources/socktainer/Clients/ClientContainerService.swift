@@ -1057,9 +1057,8 @@ struct ClientContainerService: ClientContainerProtocol {
     }
 
     /// Deletes `container` and creates `replacement` in its place, or puts it back if that fails,
-    /// then throws. The containers in its VM are deleted first and created again in the new one,
-    /// as container won't delete it under them; they never ran, as it never did. One that ran
-    /// has a rootfs this would lose, which is a 409.
+    /// then throws. The containers in its VM are deleted first and created again in the new one;
+    /// they never ran, as it never did. One that ran has a rootfs this would lose, which is a 409.
     private func replace(
         _ container: ContainerSnapshot, with replacement: ContainerConfiguration, options: ContainerCreateOptions,
         before operation: String
@@ -1070,16 +1069,8 @@ struct ClientContainerService: ClientContainerProtocol {
             throw ClientContainerError.conflict(
                 id: container.id, reason: "container \(started.id) ran in its network namespace, so \(container.id) can't be \(operation)")
         }
-        if let podId = await Self.autoRemovedPod(
-            with: container, in: all,
-            autoRemove: {
-                await Self.createOptions(of: $0).autoRemove
-            })
-        {
-            throw ClientContainerError.conflict(
-                id: container.id, reason: "\(container.id) is the last container in the network namespace of --rm container \(podId), so it can't be \(operation)")
-        }
-        let rebuilt = [container.id, replacement.id] + guests.map(\.id)
+        let owner = try await Self.owner(of: container, in: all, before: operation) { await Self.createOptions(of: $0).autoRemove }
+        let rebuilt = [container.id, replacement.id] + guests.map(\.id) + [owner].compactMap { $0 }
         await RebuildingContainers.shared.insert(rebuilt)
         do {
             try await rebuild(container, guests: guests, with: replacement, options: options, before: operation)
@@ -1090,16 +1081,20 @@ struct ClientContainerService: ClientContainerProtocol {
         await RebuildingContainers.shared.remove(rebuilt)
     }
 
-    /// The --rm container that container would remove with `container`, its last guest, once
-    /// stopped; a running one may stop before the rebuild deletes the guest.
-    static func autoRemovedPod(
-        with container: ContainerSnapshot, in all: [ContainerSnapshot], autoRemove: (String) async -> Bool
-    ) async -> String? {
-        guard let podId = container.configuration.networkContainer, all.contains(where: { $0.id == podId }),
-            !NetworkContainerMode.guestSnapshots(of: podId, in: all).contains(where: { $0.id != container.id }),
-            await autoRemove(podId)
-        else { return nil }
-        return podId
+    /// The container whose VM `container` is in, if any. Without it `container` could not be created
+    /// again: a DELETE of it waits for the rebuild, but the exit of an `--rm` one can't.
+    static func owner(
+        of container: ContainerSnapshot, in all: [ContainerSnapshot], before operation: String, autoRemove: (String) async -> Bool
+    ) async throws -> String? {
+        guard let owner = container.configuration.networkContainer else { return nil }
+        guard all.contains(where: { $0.id == owner }) else {
+            throw ClientContainerError.conflict(id: container.id, reason: "\(container.id) can't be \(operation): container \(owner), whose network it shares, is gone")
+        }
+        guard await !autoRemove(owner) else {
+            throw ClientContainerError.conflict(
+                id: container.id, reason: "\(container.id) shares the network of --rm container \(owner), which may exit meanwhile, so it can't be \(operation)")
+        }
+        return owner
     }
 
     private func rebuild(
@@ -1110,8 +1105,6 @@ struct ClientContainerService: ClientContainerProtocol {
         // Pinned before anything is deleted, as the guests are below.
         let original = Self.pinningCreation(container)
 
-        // Read before its guests go: container removes an --rm one with them, bundle included.
-        let goesWithGuests = !guests.isEmpty && options.autoRemove
         var detached: [(configuration: ContainerConfiguration, options: ContainerCreateOptions)] = []
         do {
             for guest in guests {
@@ -1121,11 +1114,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 try await containerClient.withClient { try await $0.delete(id: guest.id, force: true) }
                 detached.append((pinned, options))
             }
-            do {
-                try await containerClient.withClient { try await $0.delete(id: container.id, force: true) }
-            } catch  where Self.refusal(error, code: .notFound) != nil && goesWithGuests {
-                // An --rm container goes with its last guest.
-            }
+            try await containerClient.withClient { try await $0.delete(id: container.id, force: true) }
         } catch {
             if let lost = await reattach(detached, to: container.id, kernel: kernel) { throw lost }
             // e.g. a container that joined it meanwhile.
@@ -1397,7 +1386,7 @@ struct ClientContainerService: ClientContainerProtocol {
             do {
                 try await containerClient.withClient { try await $0.delete(id: container.id) }
             } catch {
-                // Containers share its network, or it runs.
+                // It runs.
                 guard let reason = Self.refusal(error, code: .invalidState) else { throw error }
                 throw ClientContainerError.conflict(id: container.id, reason: reason)
             }
@@ -1406,7 +1395,15 @@ struct ClientContainerService: ClientContainerProtocol {
         // be a derived Docker id, and a delete that failed leaves a container that
         // still needs its uploads.
         try await PreStartInjectionStore.shared.clear(containerId: container.id, hexId: hexId)
-        ExtraHostsFile.remove(labels: container.configuration.labels)
+        await removeExtraHosts(of: container)
+    }
+
+    /// After `container` was deleted. A failed list keeps the file: others may mount it.
+    private func removeExtraHosts(of container: ContainerSnapshot) async {
+        guard container.configuration.labels[ExtraHostsFile.label] != nil,
+            let others = try? await containerClient.withClient({ try await $0.list() })
+        else { return }
+        ExtraHostsFile.remove(labels: container.configuration.labels, unlessMountedBy: others)
     }
 
     /// Removes a container the way `delete(id:)` and `prune(filters:)` both must: the
@@ -1765,7 +1762,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 continue
             }
         }
-        // container keeps a container while others share its network: remove those first.
+        // Containers sharing another's network go before that one.
         return containersToDelete.filter { $0.configuration.networkContainer != nil }
             + containersToDelete.filter { $0.configuration.networkContainer == nil }
     }
@@ -1780,22 +1777,20 @@ struct ClientContainerService: ClientContainerProtocol {
         let spaceReclaimed: Int64 = 0
 
         var deletedIds: [String] = []
-        var podsOfDeleted: Set<String> = []
 
         for container in containersToDelete {
             do {
+                // A rebuild needs it, as for a DELETE.
+                guard await !RebuildingContainers.shared.contains(container.id) else { continue }
                 let hexId = DockerContainerID.hexId(for: container)
                 try await Self.removeInstance(hexId: hexId, nativeId: container.id) {
-                    try await Self.deleteForPrune(afterGuest: podsOfDeleted.contains(container.id)) {
-                        try await containerClient.withClient { try await $0.delete(id: container.id) }
-                    }
+                    try await containerClient.withClient { try await $0.delete(id: container.id) }
                 }
-                if let pod = container.configuration.networkContainer { podsOfDeleted.insert(pod) }
                 // Pruning reclaims a container, so it reclaims what was staged for
                 // it too: those files are whatever a client uploaded, secrets
                 // included.
                 try await PreStartInjectionStore.shared.clear(containerId: container.id, hexId: hexId)
-                ExtraHostsFile.remove(labels: container.configuration.labels)
+                await removeExtraHosts(of: container)
                 deletedIds.append(container.id)
             } catch {
                 continue
@@ -1804,23 +1799,17 @@ struct ClientContainerService: ClientContainerProtocol {
 
         return (deletedContainers: deletedIds, spaceReclaimed: spaceReclaimed)
     }
-
-    /// container removes an `--rm` container that never ran with the last container in its VM:
-    /// one whose guest `prune` deleted first is removed when its own delete finds it gone.
-    static func deleteForPrune(afterGuest: Bool, _ delete: () async throws -> Void) async throws {
-        do {
-            try await delete()
-        } catch let error as ContainerizationError where afterGuest && error.code == .notFound {}
-    }
 }
 
-/// Containers `replace` deleted and is creating again: a wait on one keeps waiting.
+/// Containers `replace` deleted and is creating again, and the one whose VM they are in: a wait on
+/// one keeps waiting, and none can be removed.
 actor RebuildingContainers {
     static let shared = RebuildingContainers()
     private var ids: [String: Int] = [:]
     private var generation = 0
     /// The generation of the last rebuild of each id, for `rebuilt(since:)`; the oldest go.
     private var lastRebuild: [String: Int] = [:]
+    private var waiters: [CheckedContinuation<Void, Never>] = []
 
     func insert(_ list: [String]) {
         generation += 1
@@ -1837,7 +1826,21 @@ actor RebuildingContainers {
             let count = (ids[id] ?? 1) - 1
             ids[id] = count > 0 ? count : nil
         }
+        let waiting = waiters
+        waiters = []
+        for continuation in waiting { continuation.resume() }
     }
+    /// Runs `body` once `id` is not being rebuilt, and again if a rebuild of it began meanwhile.
+    /// Its caller may hold a volume's gate: a rebuild listed here takes no gate or slot any more.
+    func outsideRebuild<T: Sendable>(of id: String, _ body: @Sendable () async -> T) async -> T {
+        while true {
+            while contains(id) { await withCheckedContinuation { waiters.append($0) } }
+            let start = generation
+            let result = await body()
+            if !rebuilt(since: start).contains(id) { return result }
+        }
+    }
+    var hasWaiters: Bool { !waiters.isEmpty }
     func contains(_ id: String) -> Bool { ids[id] != nil }
     var currentGeneration: Int { generation }
     /// The ids being rebuilt, or whose rebuild began after `since`.

@@ -37,7 +37,7 @@ struct ContainerAnonymousVolumesTests {
         await ContainerAutoRemoveCleanup.perform(
             hexId: id, nativeId: id, fallbackImage: "alpine", fallbackLabels: cached ? [:] : labels,
             dnsServer: nil, broadcaster: nil,
-            removeVolumes: { names in
+            removeVolumes: { names, _ in
                 for name in names { await calls.add(name) }
             })
         #expect(await calls.names == ["owned-volume"])
@@ -59,13 +59,56 @@ struct ContainerAnonymousVolumesTests {
     @Test("a volume still shared after retries is retained; other cleanup proceeds")
     func sharedVolume() async {
         let calls = VolumeCalls()
-        await ContainerAnonymousVolumes.remove(
+        let left = await ContainerAnonymousVolumes.remove(
             names: ["a", "b"], logger: Logger(label: "test"), retries: 1, retryDelayNanoseconds: 0
         ) { name in
             await calls.add(name)
             if name == "a" { throw VolumeError.volumeInUse(name) }
         }
         #expect(await calls.names == ["a", "a", "b"])
+        #expect(left == ["a"])
+    }
+
+    @Test("a volume a removed container's VM holds is removed once a guest's exit frees it, after a restart too")
+    func heldVolume() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("held-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let vm = HeldVolumes(["held", "shared"])
+        // Mounted by a listed container: retained for good, as in moby.
+        var user = makeProcessSnapshot(nativeId: "user", executable: "/bin/sh", arguments: [])
+        user.configuration.mounts = [.volume(name: "shared", format: "ext4", source: "/shared.img", destination: "/data", options: [])]
+        // The owner, still shutting down.
+        var owner = makeProcessSnapshot(nativeId: "owner", executable: "/bin/sh", arguments: [])
+        owner.configuration.mounts = [.volume(name: "held", format: "ext4", source: "/held.img", destination: "/data", options: [])]
+        let ownerId = DockerContainerID.hexId(for: owner)
+        let listed = [user, owner]
+
+        let first = HeldVolumeRemovals(remove: { await vm.remove($0) }, containers: { listed })
+        await first.configure(storageDirectory: directory, broadcaster: EventBroadcaster())
+        await first.add(["held", "shared", "free"], owner: ownerId)
+        #expect(try await pollUntil(timeoutSeconds: 10) { await first.pending == ["held": ownerId] })
+
+        let broadcaster = EventBroadcaster()
+        let second = HeldVolumeRemovals(remove: { await vm.remove($0) }, containers: { listed })
+        await second.configure(storageDirectory: directory, broadcaster: broadcaster)
+        #expect(await second.pending == ["held": ownerId])
+        await vm.release()
+        await broadcaster.broadcast(.simpleEvent(id: "guest", type: "container", status: "die"))
+        #expect(try await pollUntil(timeoutSeconds: 10) { await second.pending.isEmpty })
+        #expect(await vm.removed == ["free", "held"])
+    }
+}
+
+/// Volumes a VM holds until `release`.
+private actor HeldVolumes {
+    private var held: Set<String>
+    private(set) var removed: Set<String> = []
+    init(_ held: Set<String>) { self.held = held }
+    func release() { held = [] }
+    func remove(_ names: [String]) -> [String] {
+        removed.formUnion(Set(names).subtracting(held))
+        return names.filter(held.contains)
     }
 }
 

@@ -142,7 +142,7 @@ struct ContainerDeleteForceTests {
                 .DELETE, pattern: "/containers/{id}",
                 use: ContainerDeleteRoute.handler(
                     client: mock,
-                    removeVolumes: { names, _ in
+                    removeVolumes: { names, _, _ in
                         for name in names { await log.add("volume:\(name)") }
                     }))
             try await app.testing().test(.DELETE, "/containers/volume-owner?\(query)") { response async in

@@ -23,6 +23,59 @@ struct VolumeImageGateTests {
         #expect(await rebuilds([try container("other", status: .running, image: "/volumes/other/volume.img")]))
     }
 
+    @Test("a start in another container's VM that ends during the listing keeps that one's volume")
+    func startEndsDuringListing() async throws {
+        let gate = VolumeImageGate()
+        let log = EventLog()
+        let owner = try container("owner", status: .stopped)
+        var guest = try makeContainerSnapshot(nativeId: "guest", networks: [], labels: [:], status: .stopped)
+        guest.configuration.networkContainer = owner.id
+        let (listed, list) = AsyncStream.makeStream(of: Void.self)
+        let (started, start) = AsyncStream.makeStream(of: Void.self)
+        let (booting, boot) = AsyncStream.makeStream(of: Void.self)
+
+        let starting = Task { [guest] in
+            await gate.whileStarting(guest) {
+                boot.finish()
+                for await _ in listed {}
+            }
+            start.finish()
+        }
+        for await _ in booting {}
+        await gate.rebuild(
+            image, logger: logger,
+            listContainers: { [guest] in
+                list.finish()
+                for await _ in started {}
+                return [owner, guest]
+            }
+        ) {
+            await log.add("rebuilt")
+        }
+        await starting.value
+        #expect(await log.events.isEmpty)
+    }
+
+    @Test("the volume of a deleted container is left alone while its VM runs others")
+    func leavesVolumeOfRetiredPod() async throws {
+        let log = EventLog()
+        let configuration = try container("deleted", status: .stopped).configuration
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("retired-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let bundle = directory.appendingPathComponent("containers/.retired/deleted-1")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        try JSONEncoder().encode(configuration).write(to: bundle.appendingPathComponent("config.json"))
+
+        for image in [image, "/volumes/other/volume.img"] {
+            await VolumeImageGate().rebuild(
+                image, logger: logger, listContainers: { [] }, listRetiredPods: { RetiredPod.all(appSupport: directory) }
+            ) {
+                await log.add(image)
+            }
+        }
+        #expect(await log.events == ["/volumes/other/volume.img"])
+    }
+
     @Test("the volume is left alone when the containers cannot be listed")
     func leavesVolumeWhenListingFails() async {
         let log = EventLog()
