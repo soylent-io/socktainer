@@ -39,6 +39,11 @@ jobs:
           swift --version
           xcodebuild -version
 
+      # Its liblzma in /usr/local/lib would be linked instead of the system's.
+      - name: Unlink Homebrew's xz
+        if: matrix.arch == 'x86_64'
+        run: brew unlink xz
+
       - name: Test
         run: make test
 
@@ -48,6 +53,11 @@ jobs:
       - name: Check version
         run: |
           .build/release/socktainer --version | grep -F "socktainer: ${VERSION} "
+
+      - name: Check that only system libraries are linked
+        run: |
+          otool -L .build/release/socktainer
+          ! otool -L .build/release/socktainer | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/|@rpath/libswift)'
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
