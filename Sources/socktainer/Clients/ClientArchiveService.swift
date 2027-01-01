@@ -56,6 +56,8 @@ enum ClientArchiveError: Error, LocalizedError {
     case operationFailed(message: String)
     /// The guest cannot be reached and its rootfs is in use, so nothing can be copied in.
     case containerPaused(id: String)
+    /// The rootfs was not unmounted cleanly: it must be mounted once before it can be rewritten.
+    case journalNeedsRecovery(id: String)
 
     var errorDescription: String? {
         switch self {
@@ -75,6 +77,8 @@ enum ClientArchiveError: Error, LocalizedError {
             return "Archive operation failed: \(message)"
         case .containerPaused(let id):
             return "Container \(id) is paused, unpause the container before copying files through it"
+        case .journalNeedsRecovery(let id):
+            return "Container \(id) has filesystem changes to recover, start it once before copying files into it"
         }
     }
 }
@@ -659,6 +663,10 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
 
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
+        // The rewrite below would drop files that exist only in the journal.
+        guard !reader.needsJournalRecovery else {
+            throw ClientArchiveError.journalNeedsRecovery(id: container.id)
+        }
         try validateArchiveEntries(
             reader: reader,
             tarPath: tarPath,
@@ -667,6 +675,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         )
 
         try await putArchiveFallback(
+            reader: reader,
             rootfsPath: rootfsPath,
             destinationPath: normalizedPath,
             inputTarPath: tarPath
@@ -1457,6 +1466,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
     /// Fallback PUT using full read-modify-write approach
     private func putArchiveFallback(
+        reader: EXT4.EXT4Reader,
         rootfsPath: URL,
         destinationPath: String,
         inputTarPath: URL
@@ -1473,7 +1483,6 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
 
         // Step 1: Export existing filesystem to tar
-        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
         try reader.export(archive: FilePath(exportedTarPath.path))
 
         // Step 2: Get the size of the existing rootfs to create a new one of similar size
@@ -1482,11 +1491,11 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
         // Step 3: Create a new ext4 formatter
         // Use a minimum size that can accommodate the filesystem
-        let minSize = max(rootfsSize, 256 * 1024)  // At least 256KB
         let formatter = try EXT4.Formatter(
             FilePath(newRootfsPath.path),
             blockSize: 4096,
-            minDiskSize: minSize
+            minDiskSize: reader.rebuildMinDiskSize(fileSize: rootfsSize, atLeast: 256 * 1024),
+            journal: reader.journalConfig
         )
 
         // Step 4: Unpack the existing filesystem
