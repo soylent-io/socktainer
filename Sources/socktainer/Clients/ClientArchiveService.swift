@@ -446,12 +446,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         // The rootfs reader cannot see volume and bind mounts; a running
         // container answers through an exec in its own mount namespace.
         // A paused guest cannot serve what only it can see (mounts, paths missing from the rootfs).
-        if readsThroughGuest(
-            path: normalizedPath,
-            isRunning: container.status.isActive,
-            mountDestinations: container.configuration.mounts.map(\.destination),
-            existsInRootfs: existsInRootfs)
-        {
+        if readsThroughGuest(container: container, reader: reader, path: normalizedPath, existsInRootfs: existsInRootfs) {
             try Self.refuseIfPaused(container)
             return try await statPathViaGuestShell(container: container, path: normalizedPath)
         }
@@ -460,6 +455,9 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
 
         let (_, inode) = try reader.stat(FilePath(normalizedPath))
+        guard inode.isDirectory || !ArchiveUtility.namesDirectory(normalizedPath) else {
+            throw Self.notADirectory(normalizedPath)
+        }
         return PathStat(
             name: (normalizedPath as NSString).lastPathComponent,
             size: inode.size,
@@ -490,18 +488,15 @@ struct ClientArchiveService: ClientArchiveProtocol {
         // Check if path exists and get stat. Like moby's lstat-based path
         // resolution, a final-component symlink is reported as the symlink
         // itself (linkTarget + symlink tar entry, dangling included), while
-        // intermediate symlink components are followed.
+        // intermediate symlink components are followed, and so is one before a
+        // trailing `/` or `/.`.
         let existsInRootfs =
-            reader.exists(FilePath(normalizedPath)) || reader.exists(FilePath(normalizedPath), followSymlinks: false)
+            reader.exists(FilePath(normalizedPath))
+            || !ArchiveUtility.namesDirectory(normalizedPath) && reader.exists(FilePath(normalizedPath), followSymlinks: false)
         // Paths on volume and bind mounts are invisible to the rootfs reader;
         // a running container serves them through a guest exec.
         // A paused guest cannot serve what only it can see (mounts, paths missing from the rootfs).
-        if readsThroughGuest(
-            path: normalizedPath,
-            isRunning: container.status.isActive,
-            mountDestinations: container.configuration.mounts.map(\.destination),
-            existsInRootfs: existsInRootfs)
-        {
+        if readsThroughGuest(container: container, reader: reader, path: normalizedPath, existsInRootfs: existsInRootfs) {
             try Self.refuseIfPaused(container)
             return try await getArchiveViaGuestShell(container: container, path: normalizedPath)
         }
@@ -509,9 +504,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             throw ClientArchiveError.pathNotFound(path: normalizedPath)
         }
 
-        let (_, inode) =
-            try (try? reader.stat(FilePath(normalizedPath), followSymlinks: false))
-            ?? reader.stat(FilePath(normalizedPath))
+        let inode = try lstat(reader: reader, path: normalizedPath)
 
         // Create PathStat for the response header
         let pathStat = PathStat(
@@ -541,7 +534,9 @@ struct ClientArchiveService: ClientArchiveProtocol {
             try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
             // Extract the requested path to the staging directory
-            try extractPathToDirectory(reader: reader, sourcePath: normalizedPath, destDir: stagingDir)
+            try extractPathToDirectory(
+                reader: reader, sourcePath: resolvedDirectory(reader: reader, path: normalizedPath),
+                name: normalizedPath == "/" ? nil : baseName, destDir: stagingDir)
 
             // Create tar archive from the staging directory
             try ArchiveUtility.create(tarPath: tarPath, from: stagingDir)
@@ -575,6 +570,63 @@ struct ClientArchiveService: ClientArchiveProtocol {
         let tarData = try Data(contentsOf: tarPath)
 
         return (tarData: tarData, stat: pathStat)
+    }
+
+    /// What moby answers, with status 500, for `/file/` and `/file/.`.
+    private static func notADirectory(_ path: String) -> ClientArchiveError {
+        .operationFailed(message: "lstat \(path): not a directory")
+    }
+
+    /// The inode of `path` as lstat(2) finds it: a symlink itself, but a directory for a path that names one.
+    private func lstat(reader: EXT4.EXT4Reader, path: String) throws -> EXT4.Inode {
+        guard ArchiveUtility.namesDirectory(path) else {
+            return try (try? reader.stat(FilePath(path), followSymlinks: false).inode) ?? reader.stat(FilePath(path)).inode
+        }
+        let inode = try reader.stat(FilePath(path)).inode
+        guard inode.isDirectory else { throw Self.notADirectory(path) }
+        return inode
+    }
+
+    /// Where the symlinks lead that a `path` naming a directory (`/link/.`) follows, as `EXT4Reader`
+    /// can look at a symlink in there only by a path without others. `path` if that can't be told.
+    private func resolvedDirectory(reader: EXT4.EXT4Reader, path: String) -> String {
+        guard ArchiveUtility.namesDirectory(path),
+            let resolved = try? StagedCopyArchive.resolve(path, target: { readSymlinkTarget(reader: reader, path: "/" + $0) }),
+            let found = try? reader.stat(FilePath("/" + resolved), followSymlinks: false).inodeNumber,
+            let wanted = try? reader.stat(FilePath(path)).inodeNumber, found == wanted
+        else { return path }
+        return "/" + resolved
+    }
+
+    /// Whether `path`, or where the symlinks lead that it follows when it names a directory
+    /// (`/link/.`), is read through the guest.
+    private func readsThroughGuest(
+        container: ContainerSnapshot, reader: EXT4.EXT4Reader, path: String, existsInRootfs: Bool
+    ) -> Bool {
+        let isRunning = container.status.isActive
+        let mounts = container.configuration.mounts.map(\.destination)
+        if readsThroughGuest(path: path, isRunning: isRunning, mountDestinations: mounts, existsInRootfs: existsInRootfs) { return true }
+        guard isRunning, ArchiveUtility.namesDirectory(path) else { return false }
+
+        // In the runtime's order, outer mounts first: a mount hides the rootfs's symlinks under it.
+        var resolvedMounts: [String] = []
+        var entersMount = false
+        func resolve(_ path: String) -> String? {
+            entersMount = false
+            return try? StagedCopyArchive.resolve(path) { name in
+                if resolvedMounts.contains(where: { isPath(name, atOrUnder: $0) }) {
+                    entersMount = true
+                    return nil
+                }
+                return readSymlinkTarget(reader: reader, path: "/" + name)
+            }
+        }
+        func depth(_ mount: String) -> Int { mount.split(separator: "/").count }
+        for mount in mounts.map(ArchiveUtility.cleaned).sorted(by: { depth($0) < depth($1) }) {
+            resolvedMounts.append(resolve(mount) ?? mount)
+        }
+        _ = resolve(path)
+        return entersMount
     }
 
     /// Reading rootfs.ext4 while the guest VM writes to it is a volatile
@@ -1284,6 +1336,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     enum GuestProbeStatus: Equatable {
         case found
         case missing
+        case notADirectory
         case failed
     }
 
@@ -1305,13 +1358,16 @@ struct ClientArchiveService: ClientArchiveProtocol {
         return components.count >= mount.count && Array(components.prefix(mount.count)) == mount
     }
 
-    /// The probe script: exit 40 when the path does not exist, otherwise one
+    /// The probe script: exit 40 when the path does not exist, 43 when it names a
+    /// directory (`/file/.`) and there is something else, otherwise one
     /// `stat` line, followed by the link target for a symlink. `stat` (GNU and
     /// busybox) does not follow a final-component symlink by default, matching
     /// the rootfs reader's lstat-like semantics.
     func guestStatScript(path: String) -> String {
         let quoted = shellSingleQuoted(path)
-        return "p=\(quoted); if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then exit 40; fi; "
+        let checkFile =
+            ArchiveUtility.namesDirectory(path) ? "if [ -e \(shellSingleQuoted(ArchiveUtility.cleaned(path))) ]; then exit 43; fi; " : ""
+        return "p=\(quoted); if [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; then \(checkFile)exit 40; fi; "
             + "stat -c '%f %s %Y %u %g' \"$p\" || exit 41; if [ -L \"$p\" ]; then readlink \"$p\" || exit 41; fi"
     }
 
@@ -1322,6 +1378,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         // 126/127: the shell could not run the probe (no /bin/sh or no stat in a
         // distroless or scratch image) — report what the rootfs reader would.
         case 40, 126, 127: return .missing
+        case 43: return .notADirectory
         default: return .failed
         }
     }
@@ -1374,6 +1431,12 @@ struct ClientArchiveService: ClientArchiveProtocol {
         guard path != "/", !name.isEmpty, name != "/" else {
             return check + "tar -cf - -C '/' ."
         }
+        if path.hasSuffix("/") {
+            // `/link/` is the directory the symlink leads to, under the link's name.
+            let link = shellSingleQuoted(ArchiveUtility.cleaned(path))
+            let parent = shellSingleQuoted((ArchiveUtility.cleaned(path) as NSString).deletingLastPathComponent)
+            return check + "n=\(shellSingleQuoted(name)); if [ -L \(link) ]; then n=\"$n/.\"; fi; tar -cf - -C \(parent) -- \"$n\""
+        }
         let parent = (path as NSString).deletingLastPathComponent
         return check + "tar -cf - -C \(shellSingleQuoted(parent.isEmpty ? "/" : parent)) -- \(shellSingleQuoted(name))"
     }
@@ -1419,6 +1482,8 @@ struct ClientArchiveService: ClientArchiveProtocol {
         switch guestProbeStatus(exitCode: exitCode) {
         case .missing:
             throw ClientArchiveError.pathNotFound(path: path)
+        case .notADirectory:
+            throw Self.notADirectory(path)
         case .failed:
             let detail = stderr.isEmpty ? "" : ": \(stderr)"
             throw ClientArchiveError.operationFailed(message: "guest stat of \(path) failed (exit \(exitCode))\(detail)")
@@ -1639,12 +1704,11 @@ struct ClientArchiveService: ClientArchiveProtocol {
     /// Extract a path from the ext4 filesystem to a local directory.
     /// Symlinks are reported as symlinks (non-following stat, matching moby's
     /// lstat semantics) — recursive children are only listed for real
-    /// directories, never followed through symlinks.
-    private func extractPathToDirectory(reader: EXT4.EXT4Reader, sourcePath: String, destDir: URL) throws {
-        let (_, inode) =
-            try (try? reader.stat(FilePath(sourcePath), followSymlinks: false))
-            ?? reader.stat(FilePath(sourcePath))
-        let baseName = sourcePath == "/" ? nil : (sourcePath as NSString).lastPathComponent
+    /// directories, never followed through symlinks. `name` replaces the
+    /// source's own in `destDir`.
+    private func extractPathToDirectory(reader: EXT4.EXT4Reader, sourcePath: String, name: String? = nil, destDir: URL) throws {
+        let inode = try lstat(reader: reader, path: sourcePath)
+        let baseName = name ?? (sourcePath == "/" ? nil : (sourcePath as NSString).lastPathComponent)
 
         if inode.isDirectory {
             let dirDest: URL

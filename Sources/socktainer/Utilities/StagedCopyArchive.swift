@@ -239,6 +239,11 @@ enum StagedCopyArchive {
     /// Relative targets start at the link's directory, absolute ones at the rootfs
     /// root, and `..` never leaves the rootfs.
     static func resolve(_ path: String, symlinks: [String: String]) throws -> String {
+        try resolve(path) { symlinks[$0] }
+    }
+
+    /// The same, with `target` giving where the symlink at a path leads, or nil if there is none.
+    static func resolve(_ path: String, target: (String) -> String?) throws -> String {
         var resolved: [Substring] = []
         var pending = Array(path.split(separator: "/").reversed())
         var followed = 0
@@ -249,7 +254,7 @@ enum StagedCopyArchive {
             case "..":
                 _ = resolved.popLast()
             default:
-                guard let target = symlinks[(resolved + [component]).joined(separator: "/")] else {
+                guard let target = target((resolved + [component]).joined(separator: "/")) else {
                     resolved.append(component)
                     continue
                 }

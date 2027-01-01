@@ -1,3 +1,4 @@
+import ContainerizationArchive
 import Foundation
 import Testing
 
@@ -93,6 +94,28 @@ struct ClientArchiveServiceGuestReadTests {
             "docker cp rebases entries on the source basename; `-C <dir> .` drops it: \(command)")
     }
 
+    @Test("a symlink with a trailing slash is archived as the directory it leads to, under its own name", arguments: ["dir", "link"])
+    func directoryArchiveFollowsNamedSymlink(name: String) throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("guest-tar-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("dir"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data().write(to: dir.appendingPathComponent("dir/f"))
+        try FileManager.default.createSymbolicLink(atPath: dir.path + "/link", withDestinationPath: "dir")
+        let tarPath = dir.appendingPathComponent("out.tar")
+        try Data().write(to: tarPath)
+
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = ["-c", service.guestDirectoryArchiveCommand(path: dir.path + "/" + name + "/")]
+        shell.standardOutput = try FileHandle(forWritingTo: tarPath)
+        try shell.run()
+        shell.waitUntilExit()
+
+        #expect(shell.terminationStatus == 0)
+        let paths = try ArchiveReader(file: tarPath).makeStreamingIterator().map { StagedCopyArchive.normalize($0.0.path ?? "") }
+        #expect(paths.contains(name + "/f"), "\(paths)")
+    }
+
     @Test("the root directory is archived as `.`")
     func rootDirectoryArchive() {
         #expect(service.guestDirectoryArchiveCommand(path: "/").hasSuffix("tar -cf - -C '/' ."))
@@ -151,18 +174,39 @@ struct ClientArchiveServiceGuestReadTests {
         let link = dir.appendingPathComponent("link")
         try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/target")
 
+        #expect(
+            try probeStatus(path: link.path, environment: ["PATH": bin.path]) == .failed,
+            "the path exists; a 404 would tell the client it does not")
+    }
+
+    @Test("the probe tells a file named as a directory from a missing path", arguments: ["/", "/."])
+    func probeOfTrailingDot(suffix: String) throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("probe-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data().write(to: dir.appendingPathComponent("it's"))
+        for (link, target) in [("link", "it's"), ("dangling", "nowhere")] {
+            try FileManager.default.createSymbolicLink(atPath: dir.path + "/" + link, withDestinationPath: target)
+        }
+
+        for (name, expected) in [
+            ("it's", ClientArchiveService.GuestProbeStatus.notADirectory), ("link", .notADirectory), ("dangling", .missing), ("none", .missing),
+        ] {
+            #expect(try probeStatus(path: dir.path + "/" + name + suffix) == expected, "\(name)")
+        }
+    }
+
+    /// What the probe script, run on this host, says about `path`.
+    private func probeStatus(path: String, environment: [String: String]? = nil) throws -> ClientArchiveService.GuestProbeStatus {
         let shell = Process()
         shell.executableURL = URL(fileURLWithPath: "/bin/sh")
-        shell.arguments = ["-c", service.guestStatScript(path: link.path)]
-        shell.environment = ["PATH": bin.path]
+        shell.arguments = ["-c", service.guestStatScript(path: path)]
+        if let environment { shell.environment = environment }
         shell.standardOutput = FileHandle.nullDevice
         shell.standardError = FileHandle.nullDevice
         try shell.run()
         shell.waitUntilExit()
-
-        #expect(
-            service.guestProbeStatus(exitCode: shell.terminationStatus) == .failed,
-            "the path exists; a 404 would tell the client it does not (exit \(shell.terminationStatus))")
+        return service.guestProbeStatus(exitCode: shell.terminationStatus)
     }
 
     @Test("a path on the rootfs and outside mounts stays on the rootfs reader")

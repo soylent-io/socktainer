@@ -388,6 +388,102 @@ struct ClientArchiveServicePreStartTests {
         #expect(entries[0].type == .symbolicLink)
     }
 
+    @Test("a file is no directory, also through a symlink, as in moby", arguments: ["/etc/passwd/.", "/etc/passwd/", "/file/.", "/file/"])
+    func trailingDotOnFile(path: String) async throws {
+        let (fixture, container) = try fixtureWithLinks()
+        defer { fixture.cleanUp() }
+
+        func isNotADirectory(_ error: any Error) -> Bool {
+            guard case ClientArchiveError.operationFailed("lstat \(path): not a directory") = error else { return false }
+            return true
+        }
+        await #expect { try await fixture.service.getArchive(container: container, path: path) } throws: { isNotADirectory($0) }
+        await #expect { try await fixture.service.statPath(container: container, path: path) } throws: { isNotADirectory($0) }
+    }
+
+    @Test(
+        "a symlink to a directory is followed for a trailing `/` or `/.`, as in moby",
+        arguments: [("/dir/.", "."), ("/dir/", "dir"), ("/etc/.", "."), ("/etc/", "etc")])
+    func trailingDotOnDirectory(path: String, name: String) async throws {
+        let (fixture, container) = try fixtureWithLinks()
+        defer { fixture.cleanUp() }
+
+        let (tarData, stat) = try await fixture.service.getArchive(container: container, path: path)
+
+        #expect(stat.name == name)
+        #expect(stat.linkTarget == "")
+        let entries = try fixture.tarEntries(tarData)
+        // What is in it stays as it is, a dangling symlink too.
+        for (file, type) in [("passwd", URLFileResourceType.regular), ("mtab", .symbolicLink), ("none", .symbolicLink)] {
+            let path = name == "." ? file : "\(name)/\(file)"
+            #expect(entries.contains { StagedCopyArchive.normalize($0.path) == path && $0.type == type }, "\(file): \(entries)")
+        }
+    }
+
+    @Test(
+        "a symlink into a mount is not followed on the rootfs, which has only the mount point",
+        arguments: [
+            ("/dir/.", "/etc"), ("/hop/", "/etc"), ("/root/dir/.", "/etc"),
+            // The mount's own destination leads through a symlink.
+            ("/dir/.", "/dir"), ("/etc/.", "/dir"), ("/dir/.", "/deep/../etc"),
+            // The mount hides the symlink that leads out of it.
+            ("/sub/out/.", "/sub"), ("/insub/out/.", "/sub"),
+            // The mount may have a symlink at `/sub/x`.
+            ("/through/.", "/sub"),
+        ])
+    func trailingDotOnSymlinkIntoMount(path: String, mount: String) async throws {
+        let (fixture, container) = try fixtureWithLinks()
+        defer { fixture.cleanUp() }
+        var configuration = container.configuration
+        configuration.mounts = [.virtiofs(source: "/nowhere", destination: mount, options: [])]
+        // Paused, so that a read through the guest is refused rather than tried.
+        let paused = ContainerSnapshot(configuration: configuration, status: .paused, networks: [], startedDate: nil)
+
+        func isPaused(_ error: any Error) -> Bool {
+            guard case ClientArchiveError.containerPaused = error else { return false }
+            return true
+        }
+        await #expect { try await fixture.service.getArchive(container: paused, path: path) } throws: { isPaused($0) }
+        await #expect { try await fixture.service.statPath(container: paused, path: path) } throws: { isPaused($0) }
+    }
+
+    @Test("a mount inside another is not where the symlink leads that the outer one hides")
+    func trailingDotBesideNestedMount() async throws {
+        let (fixture, container) = try fixtureWithLinks()
+        defer { fixture.cleanUp() }
+        var configuration = container.configuration
+        configuration.mounts = ["/sub/out", "/sub"].map { .virtiofs(source: "/nowhere", destination: $0, options: []) }
+        let paused = ContainerSnapshot(configuration: configuration, status: .paused, networks: [], startedDate: nil)
+
+        #expect(try await fixture.service.statPath(container: paused, path: "/dir/.").name == ".")
+    }
+
+    @Test("a dangling symlink with a trailing `/.` is not found")
+    func trailingDotOnDanglingSymlink() async throws {
+        let (fixture, container) = try fixtureWithLinks()
+        defer { fixture.cleanUp() }
+
+        await #expect {
+            try await fixture.service.getArchive(container: container, path: "/dangling/.")
+        } throws: { error in
+            guard case ClientArchiveError.pathNotFound = error else { return false }
+            return true
+        }
+    }
+
+    private func fixtureWithLinks() throws -> (PreStartFixture, ContainerSnapshot) {
+        let fixture = PreStartFixture()
+        try fixture.writeSnapshot(
+            digest: "abc123", files: ["/etc/passwd": "root\n", "/sub/x/f": ""],
+            links: [
+                "/file": "/etc/passwd", "/dir": "/etc", "/etc/mtab": "passwd", "/etc/none": "/nowhere", "/hop": "./dir", "/root": "/", "/sub/out": "/etc", "/insub": "/sub",
+                "/deep": "/sub/x", "/through": "/sub/x/../../etc",
+                "/dangling": "/nowhere",
+            ])
+        try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
+        return (fixture, try fixture.makeContainer(id: "web"))
+    }
+
     @Test("a symlink in the snapshot is served as a symlink, dangling included")
     func symlinkFromSnapshot() async throws {
         let fixture = PreStartFixture()

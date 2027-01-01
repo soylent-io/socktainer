@@ -189,6 +189,12 @@ struct ArchiveUtility {
         return path.utf8.last == slash ? directory : cleaned
     }
 
+    /// Whether `path`, from `cleanedForReading`, ends in `/` or `/.`: it then names a directory, if
+    /// need be through a symlink, or nothing.
+    static func namesDirectory(_ path: String) -> Bool {
+        path.hasSuffix("/") || path.hasSuffix("/.")
+    }
+
     /// Where an archive entry goes under `destinationPath`. Throws for one that leaves it; an
     /// absolute one can't, as in moby.
     static func destinationPath(for entryPath: String?, under destinationPath: String) throws -> String? {
