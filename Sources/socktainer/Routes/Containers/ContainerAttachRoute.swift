@@ -172,7 +172,7 @@ extension ContainerAttachRoute {
                 return try await attachStoppedOutputOnly(
                     req: req,
                     client: client,
-                    hexId: id,
+                    hexId: DockerContainerID.hexId(for: container),
                     container: container,
                     query: query,
                     isTTY: isTTY,
@@ -186,7 +186,7 @@ extension ContainerAttachRoute {
             return try await handleAttachWithStdin(
                 req: req,
                 client: client,
-                hexId: id,
+                hexId: DockerContainerID.hexId(for: container),
                 container: container,
                 query: query,
                 isUpgrade: isUpgrade,
@@ -230,8 +230,9 @@ extension ContainerAttachRoute {
 
                 // Wait until the log file is available (container must be created first).
                 var logHandle: FileHandle? = nil
+                let hexId = DockerContainerID.hexId(for: container)
                 while logHandle == nil {
-                    if let fhs = try? await ContainerClient().logs(id: container.id), !fhs.isEmpty {
+                    if let fhs = try? await NativeIdStores.following(container.id, hexId: hexId, { try await ContainerClient().logs(id: $0) }), !fhs.isEmpty {
                         logHandle = fhs[0]
                         // Close the boot-log handle we don't need.
                         if fhs.count > 1 { try? fhs[1].close() }
@@ -274,14 +275,14 @@ extension ContainerAttachRoute {
                 // until the container is no longer running, then do a final drain.
                 // A snapshot attach (stream=0) drains once and ends instead of
                 // following.
-                let containerClient = ContainerClient()
+                let containerClient = ReconnectingContainerClient()
                 do {
                     _ = try await drainAvailable()
                     while stream {
                         let wrote = try await drainAvailable()
                         if !wrote {
-                            let current = try? await containerClient.get(id: container.id)
-                            if current?.status.isActive != true {
+                            let status = await containerClient.status(of: container)
+                            if status?.isActive != true {
                                 // Give the log a brief moment to flush the last bytes.
                                 try? await Task.sleep(nanoseconds: 100_000_000)  // 100ms
                                 _ = try await drainAvailable()
@@ -295,7 +296,7 @@ extension ContainerAttachRoute {
                     await broadcastLogDetach(
                         container: container,
                         stream: stream,
-                        currentStatus: (try? await containerClient.get(id: container.id))?.status,
+                        currentStatus: await containerClient.status(of: container),
                         broadcaster: broadcaster
                     )
                 }
@@ -309,6 +310,15 @@ extension ContainerAttachRoute {
             headers: headers,
             body: body
         )
+    }
+
+    /// Joins the run of `process`, which the start it was attached for began, and keeps the process for
+    /// resizes, under the name the container has now. Returns the run's `DieEventOwnership` epoch.
+    static func joinRun(of container: ContainerSnapshot, hexId: String, process: any ClientProcess) async -> Int {
+        let nativeId = await RenameExclusion.shared.holding(hexId, nativeId: container.id)
+        defer { RenameExclusion.shared.release(hexId) }
+        await ProcessRegistry.shared.set(id: nativeId, process: process)
+        return await DieEventOwnership.shared.beginRun(id: nativeId)
     }
 
     /// Parks `pipes` for the container's next start, or fails when another client is already
@@ -415,8 +425,7 @@ extension ContainerAttachRoute {
                 else { return }
                 let process = started.process
                 // Joins the run `POST /start` opened for this start.
-                let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
-                await ProcessRegistry.shared.set(id: container.id, process: process)
+                let runEpoch = await joinRun(of: container, hexId: hexId, process: process)
 
                 await withTaskGroup(of: Void.self) { group in
                     // Process monitor — stdout/stderr write ends and stdin read are Apple-owned.
@@ -561,8 +570,7 @@ extension ContainerAttachRoute {
                 }
                 let process = started.process
                 // Joins the run `POST /start` opened for this start.
-                let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
-                await ProcessRegistry.shared.set(id: container.id, process: process)
+                let runEpoch = await joinRun(of: container, hexId: hexId, process: process)
 
                 await withTaskGroup(of: Void.self) { group in
                     // Process monitor - when process exits, close pipes and finish stream
@@ -678,8 +686,7 @@ extension ContainerAttachRoute {
             }
             let process = started.process
             // Joins the run `POST /start` opened for this start.
-            let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
-            await ProcessRegistry.shared.set(id: container.id, process: process)
+            let runEpoch = await joinRun(of: container, hexId: hexId, process: process)
 
             tcpHandler.setStdinWriter(pipes.stdin!.write)
 
@@ -832,7 +839,7 @@ extension ContainerAttachRoute {
                     await broadcastInteractiveDetach(
                         container: container,
                         channelActive: channel.isActive,
-                        recordedExitCode: await ContainerExitCodeStore.shared.get(id: container.id),
+                        recordedExitCode: await ContainerExitCodeStore.shared.get(id: NativeIdStores.nativeId(container.id, hexId: hexId)),
                         broadcaster: broadcaster
                     )
                 }

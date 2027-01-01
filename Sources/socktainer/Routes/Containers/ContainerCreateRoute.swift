@@ -258,9 +258,8 @@ extension ContainerCreateRoute {
             )
             if ContainerCreateRoute.shouldRewriteLoopback(labels: body.Labels),
                 let firstNet = namedNet,
-                let networkResource = try? await NetworkClient().get(id: firstNet)
+                let gatewayIP = (try? await NetworkClient().get(id: firstNet))?.knownGateway?.description
             {
-                let gatewayIP = networkResource.status.ipv4Gateway.description
                 if !gatewayIP.isEmpty && gatewayIP != "0.0.0.0" {
                     let rewritten = ContainerCreateRoute.rewriteLoopbackToGateway(mergedEnv, gatewayIP: gatewayIP)
                     if rewritten != mergedEnv {

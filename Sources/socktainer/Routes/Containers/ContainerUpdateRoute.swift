@@ -118,7 +118,9 @@ struct ContainerUpdateRoute: RouteCollection {
     private static func setMemory(_ bytes: UInt64, of container: ContainerSnapshot, hexId: String, client: ClientContainerProtocol) async throws {
         try await MemoryLimitStore.shared.serialized(hexId: hexId) {
             do {
-                try await client.setMemory(id: container.id, bytes: bytes)
+                try await client.holding(container) { nativeId in
+                    try await client.setMemory(id: nativeId, bytes: bytes)
+                }
             } catch let error as ClientContainerError where error.isConflict {
                 throw error  // refused before any change
             } catch {
@@ -126,7 +128,7 @@ struct ContainerUpdateRoute: RouteCollection {
                 throw error
             }
             // Recorded only for the run `container` was seen in: it may have restarted meanwhile.
-            let now = try? await client.getContainer(id: container.id)
+            let now = try? await client.getContainer(hexId: hexId, nativeId: container.id)
             if let now, now.status.isActive, now.startedDate == container.startedDate {
                 await MemoryLimitStore.shared.set(bytes, hexId: hexId, startedDate: container.startedDate)
             } else {

@@ -21,7 +21,7 @@ actor ContainerRestartState {
         lastGeneration += 1
         return lastGeneration
     }
-    /// Exit observers armed per container (`beginWatchingExit`).
+    /// Exit observers armed per container (`beginWatchingExit`), by Docker id.
     private var exitWatchers: [String: Int] = [:]
     /// The run a restart is stopping: its generation, the one in its place meanwhile, and whether
     /// its observer waits.
@@ -157,35 +157,34 @@ actor ContainerRestartState {
         generation[id] = nextGeneration()
     }
 
-    /// An exit observer was armed for `id`: until it ends, its exit isn't handled.
-    func beginWatchingExit(id: String) {
-        exitWatchers[id, default: 0] += 1
+    /// An exit observer was armed for the container: until it ends, its exit isn't handled.
+    func beginWatchingExit(hexId: String) {
+        exitWatchers[hexId, default: 0] += 1
     }
 
-    func endWatchingExit(id: String) {
-        let left = (exitWatchers[id] ?? 0) - 1
-        exitWatchers[id] = left > 0 ? left : nil
+    func endWatchingExit(hexId: String) {
+        let left = (exitWatchers[hexId] ?? 0) - 1
+        exitWatchers[hexId] = left > 0 ? left : nil
     }
 
     enum ExitHandling: Equatable { case handled, handling, restartPending }
 
     /// Whether a stopped container's exit is handled: its observers ended, and no restart is pending.
-    func exitHandling(id: String) -> ExitHandling {
+    func exitHandling(id: String, hexId: String) -> ExitHandling {
         if pendingRestart.contains(id) { return .restartPending }
-        return exitWatchers[id] == nil ? .handled : .handling
+        return exitWatchers[hexId] == nil ? .handled : .handling
     }
 }
 
 extension ContainerRestartState: NativeIdKeyed {
     /// The old name's generation moves on, as on a delete, so nothing left on it acts on a new
     /// container that takes it.
-    func renameNativeId(from oldId: String, to newId: String) {
+    func renameNativeId(from oldId: String, to newId: String, running: Bool) {
         if explicitlyStopped.remove(oldId) != nil { explicitlyStopped.insert(newId) }
         if pendingRestart.remove(oldId) != nil { pendingRestart.insert(newId) }
         if stoppedWhilePending.remove(oldId) != nil { stoppedWhilePending.insert(newId) }
         attempts[newId] = attempts.removeValue(forKey: oldId)
         backoffMillis[newId] = backoffMillis.removeValue(forKey: oldId)
-        exitWatchers[newId] = exitWatchers.removeValue(forKey: oldId)
         // 0 as `currentGeneration` gave it out, e.g. to recovery.
         generation[newId] = generation[oldId] ?? 0
         generation[oldId] = nextGeneration()

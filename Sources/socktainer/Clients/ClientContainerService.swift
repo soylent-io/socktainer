@@ -70,6 +70,10 @@ actor ContainerExitCodeStore {
     private func record(id: String, _ exit: Exit) {
         exits[id] = exit
         openRuns[id]?.remove(exit.generation)
+        resume(id: id, exit)
+    }
+
+    private func resume(id: String, _ exit: Exit) {
         // Resume anyone awaiting this container's exit code (e.g. the die-event observer),
         // delivering the authoritative recorded value rather than a timed-poll fallback.
         guard let waiting = waiters.removeValue(forKey: id) else { return }
@@ -100,6 +104,8 @@ actor ContainerExitCodeStore {
         // Those already waiting under the new name get its next code too.
         let waiting = waiters.removeValue(forKey: newId) ?? []
         waiters[newId] = waiting.map { (min($0.since, generation), $0.continuation) } + (waiters.removeValue(forKey: oldId) ?? [])
+        // One that came under the new name while the exit was still under the old one.
+        if let exit = exits[newId] { resume(id: newId, exit) }
     }
 
     func waiterCount(id: String) -> Int {
@@ -145,6 +151,7 @@ actor ContainerExitCodeStore {
     /// Opens a generation for a run about to launch and returns it. The previous code is hidden
     /// at once: a wait must not take it for the new run's.
     func beginLaunch(id: String, hexId: String) -> Int {
+        NativeIdStores.runBegins(id, hexId: hexId)
         remove(id: id)
         // The attach monitor also records under the hex id, so a next-exit wait by it needs a new generation too.
         remove(id: hexId)
@@ -193,7 +200,10 @@ actor ContainerExitCodeStore {
     /// If a code is already present it returns immediately. This avoids the grace-poll/`?? 0`
     /// race that `wait(condition:)` is subject to under load — the recorder calls `set(id:)`
     /// with the real code once the init process exits, which resumes the waiter deterministically.
-    func waitForCode(id: String) async -> Int32 {
+    /// With `hexId`, `id` may be an earlier name of the container.
+    func waitForCode(id: String, hexId: String? = nil) async -> Int32 {
+        // Read here, not by the caller: a rename either moves the waiter below or shows here.
+        let id = NativeIdStores.nativeId(id, hexId: hexId)
         if let code = get(id: id) { return code }
         return await withCheckedContinuation { continuation in
             waiters[id, default: []].append((currentGeneration(id: id), continuation))
@@ -234,7 +244,7 @@ actor ContainerExitCodeStore {
 }
 
 extension ContainerExitCodeStore: NativeIdKeyed {
-    func renameNativeId(from oldId: String, to newId: String) { move(from: oldId, to: newId) }
+    func renameNativeId(from oldId: String, to newId: String, running: Bool) { move(from: oldId, to: newId) }
 }
 
 protocol ClientContainerProtocol: Sendable {
@@ -278,7 +288,7 @@ enum ClientContainerError: Error {
     case invalidName(String)
     case nameConflict(String)
     case renameRequiresUnstarted(id: String)
-    case renameRequiresStopped(id: String)
+    case renameBusy(id: String)
     /// The runtime refuses the change in the container's current setup, e.g. while others share its VM.
     case conflict(id: String, reason: String)
     /// The container whose network namespace this one joins (`container:<reference>`) is gone.
@@ -992,6 +1002,8 @@ struct ClientContainerService: ClientContainerProtocol {
             let code = await ContainerExitCodeStore.resolveExitCode(logger: exitLogger) {
                 try await booted.wait()
             }
+            let containerId = await RenameExclusion.shared.holding(hexId, nativeId: containerId)
+            defer { RenameExclusion.shared.release(hexId) }
             // A newer run of this container may have started while the wait was in
             // flight; its exit code must not be clobbered by this run's late one.
             guard await ContainerExitCodeStore.shared.set(id: containerId, code: code, generation: codeGeneration) else {
@@ -1191,9 +1203,10 @@ struct ClientContainerService: ClientContainerProtocol {
     }
 
     func stop(id: String, signal: String?, timeout: Int?) async throws {
-        guard let container = try await getContainer(id: id) else {
+        guard let (container, heldKey) = try await getContainerHeld(id: id) else {
             throw ClientContainerError.notFound(id: id)
         }
+        defer { RenameExclusion.shared.release(heldKey) }
         try await stopping(container) {
             try await Self.withStopSlot(id: container.id) {
                 try await self.stopInternal(container: container, signal: signal, timeout: timeout)
@@ -1239,9 +1252,10 @@ struct ClientContainerService: ClientContainerProtocol {
     }
 
     func kill(id: String, signal: String?) async throws {
-        guard let container = try await getContainer(id: id) else {
+        guard let (container, heldKey) = try await getContainerHeld(id: id) else {
             throw ClientContainerError.notFound(id: id)
         }
+        defer { RenameExclusion.shared.release(heldKey) }
 
         guard container.status.isActive else {
             throw ClientContainerError.notRunning(id: container.id)
@@ -1259,9 +1273,10 @@ struct ClientContainerService: ClientContainerProtocol {
     func unpause(id: String) async throws { try await setPaused(false, id: id) }
 
     private func setPaused(_ pause: Bool, id: String) async throws {
-        guard let container = try await getContainer(id: id) else {
+        guard let (container, heldKey) = try await getContainerHeld(id: id) else {
             throw ClientContainerError.notFound(id: id)
         }
+        defer { RenameExclusion.shared.release(heldKey) }
         try Self.checkPausable(container, pause: pause)
         // Flush first: a paused guest cannot, and commit, export and cp read its rootfs from the host.
         if pause, await !ClientArchiveService.guardedFlush(container, { try await ClientArchiveService.syncGuest(container: container) }) {
@@ -1378,9 +1393,10 @@ struct ClientContainerService: ClientContainerProtocol {
     }
 
     func delete(id: String) async throws {
-        guard let container = try await getContainer(id: id) else {
+        guard let (container, heldKey) = try await getContainerHeld(id: id) else {
             throw ClientContainerError.notFound(id: id)
         }
+        defer { RenameExclusion.shared.release(heldKey) }
         let hexId = DockerContainerID.hexId(for: container)
         try await Self.removeInstance(hexId: hexId, nativeId: container.id) {
             do {
@@ -1442,10 +1458,10 @@ struct ClientContainerService: ClientContainerProtocol {
         ConnectedNetworkAliases.shared.forget(nativeId: nativeId)
     }
 
-    /// container renames a stopped container with an id seed (all created since container
-    /// 1.8.0-multiarch.9), keeping its Docker id. Others (`renamePath`) are rebuilt under the new
-    /// name, which only one that never booted survives, as Compose's fresh replacement on recreate:
-    /// the rebuild discards the rootfs. A running or paused one is refused.
+    /// container renames a stopped, running or paused container with an id seed (all created since
+    /// container 1.8.0-multiarch.9), keeping its Docker id. Others (`renamePath`) are rebuilt under
+    /// the new name, which only one that never booted survives, as Compose's fresh replacement on
+    /// recreate: the rebuild discards the rootfs.
     func rename(id: String, newName: String) async throws {
         let newId = ContainerNameUtility.sanitize(newName)
         guard ManagedContainer.nameValid(newId) else {
@@ -1462,7 +1478,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 return true
             }
             // It may have run since the last pass; its observer needs the slot to finish.
-            guard try await Self.exitHandled(container) else { return false }
+            guard try await Self.readyForRename(container) else { return false }
             let staged = Set(try await PreStartInjectionStore.shared.pending(containerId: oldId).map(\.hostPath))
             let path = try Self.renamePath(
                 id: oldId, seeded: container.configuration.labels[DockerContainerID.idSeedLabel] != nil,
@@ -1470,10 +1486,14 @@ struct ClientContainerService: ClientContainerProtocol {
                 ran: !container.hasNeverStarted)
             let hexId = DockerContainerID.hexId(for: container)
             if path == .native {
-                try await Self.renaming(from: oldId, to: newId, hexId: hexId) {
+                try await Self.renaming(from: oldId, to: newId, hexId: hexId, running: container.status.isActive) {
                     do {
                         try await self.containerClient.withClient { try await $0.rename(id: oldId, newId: newId) }
                     } catch {
+                        // The API server crashed meanwhile, and finished the rename as it came back.
+                        if let now = try? await self.containerClient.withClient({ try await $0.get(id: newId) }), DockerContainerID.hexId(for: now) == hexId {
+                            return
+                        }
                         throw Self.renameError(error, oldId: oldId, newId: newId)
                     }
                 }
@@ -1490,7 +1510,7 @@ struct ClientContainerService: ClientContainerProtocol {
 
             // Read before the store moves: socktainer's record of them moves with it.
             let options = await Self.createOptions(of: oldId)
-            try await Self.renaming(from: oldId, to: newId, hexId: hexId) {
+            try await Self.renaming(from: oldId, to: newId, hexId: hexId, running: false) {
                 try await self.replace(container, with: renamed, options: options, before: "renamed")
             }
             return true
@@ -1499,7 +1519,7 @@ struct ClientContainerService: ClientContainerProtocol {
 
     enum RenamePath: Equatable { case native, rebuild }
 
-    /// How a stopped container is renamed.
+    /// How a container is renamed.
     /// container renames keeping the mounts, so a container that mounts its staged files is
     /// rebuilt with them moved, which only one that never ran survives. One that ran keeps
     /// its name: they can't move, and left behind they'd be shared with the next container
@@ -1514,13 +1534,13 @@ struct ClientContainerService: ClientContainerProtocol {
         return .rebuild
     }
 
-    /// Renames `id` to `newId` once its exit is handled, with `body` under `admission`: its exit
-    /// observer looks the container up under it, so that wait is outside. Each pass looks it up
-    /// again, and waits for its volume copy-up, which reads the rootfs a rename may replace.
-    /// The same name, a taken one, or a container running answer at once. `body` checks
-    /// again under `admission`, given the container whose starts are held off meanwhile
-    /// (`exclusion`), and returns false to have a later pass try again. One being started or
-    /// restarted, or with an attach parked for its start, counts as running.
+    /// Renames `id` to `newId` with `body`, a stopped one once its exit is handled. `body` runs under
+    /// `admission`: its exit observer looks the container up under it, so that wait is outside. Each
+    /// pass looks it up again, and waits for its volume copy-up, which reads the rootfs a rename may
+    /// replace. The same name or a taken one answer at once. `body` checks again under `admission`,
+    /// given the container whose starts are held off meanwhile (`exclusion`), and returns false to
+    /// have a later pass try again. One held by a start, a stop or its exit is waited for; one with
+    /// an attach parked for its start is refused.
     static func admitRename(
         _ id: String, to newId: String, lookup: (String) async throws -> ContainerSnapshot?,
         admission: VMLifecycleAdmission, timeout: Duration = .seconds(10), pollInterval: Duration = .milliseconds(50),
@@ -1535,48 +1555,50 @@ struct ClientContainerService: ClientContainerProtocol {
             // Set after the first lookups, which may queue behind another rename or rebuild, and the copy-up.
             let deadline = firstDeadline ?? ContinuousClock.now + timeout
             firstDeadline = deadline
-            if try await exitHandled(found, state: state) {
+            if try await readyForRename(found, state: state) {
                 let renamed = try await exclusion.renaming(DockerContainerID.hexId(for: found)) {
                     guard await PendingAttachStart.shared.parkedToken(containerId: found.id) == nil else {
-                        throw ClientContainerError.renameRequiresStopped(id: found.id)
+                        throw ClientContainerError.renameBusy(id: found.id)
                     }
                     return try await admission.withSlot { try await body(found) }
                 }
-                guard let renamed else { throw ClientContainerError.renameRequiresStopped(id: found.id) }
-                if renamed { return }
+                if renamed == true { return }
             }
-            guard ContinuousClock.now < deadline else { throw ClientContainerError.renameRequiresStopped(id: found.id) }
+            guard ContinuousClock.now < deadline else { throw ClientContainerError.renameBusy(id: found.id) }
             try await Task.sleep(for: pollInterval)
         }
     }
 
-    /// Whether `container` needs renaming to `newId`; throws if the name is taken or it runs.
-    /// One stopping is waited for.
+    /// Whether `container` needs renaming to `newId`; throws if the name is taken, or it runs and
+    /// container can't rename it. One stopping is waited for.
     static func renameNeeded(
         _ container: ContainerSnapshot, to newId: String, lookup: (String) async throws -> ContainerSnapshot?
     ) async throws -> Bool {
         guard newId != container.id else { return false }
         if try await lookup(newId)?.id == newId { throw ClientContainerError.nameConflict(newId) }
-        guard container.status == .stopped || container.status == .stopping else {
+        switch container.status {
+        case .stopped, .stopping: return true
+        case .running, .paused:
             guard container.configuration.labels[DockerContainerID.idSeedLabel] != nil else {
                 throw ClientContainerError.renameRequiresUnstarted(id: container.id)
             }
-            throw ClientContainerError.renameRequiresStopped(id: container.id)
+            return true
+        default: throw ClientContainerError.renameBusy(id: container.id)
         }
-        return true
     }
 
-    /// Whether `container` is stopped and its exit handled: its exit observers, which hold its
-    /// native id, ended. One with a restart pending is restarting, not stopped.
-    static func exitHandled(
+    /// Whether `container` runs, or is stopped and its exit handled: its exit observers, which hold
+    /// its native id, ended. One with a restart pending is restarting, not stopped.
+    static func readyForRename(
         _ container: ContainerSnapshot, state: ((String) async -> ContainerRestartState.ExitHandling)? = nil
     ) async throws -> Bool {
+        if container.status.isActive { return true }
         guard container.status == .stopped else { return false }
-        let state = state ?? { await ContainerRestartState.shared.exitHandling(id: $0) }
+        let state = state ?? { await ContainerRestartState.shared.exitHandling(id: $0, hexId: DockerContainerID.hexId(for: container)) }
         switch await state(container.id) {
         case .handled: return true
         case .handling: return false
-        case .restartPending: throw ClientContainerError.renameRequiresStopped(id: container.id)
+        case .restartPending: throw ClientContainerError.renameBusy(id: container.id)
         }
     }
 
@@ -1586,7 +1608,7 @@ struct ClientContainerService: ClientContainerProtocol {
     /// fails, and the new name takes no create meanwhile. What socktainer keeps by native id
     /// follows a rename that succeeded (`NativeIdStores`). `move`, if given, moves both ways.
     static func renaming(
-        from oldId: String, to newId: String, hexId: String? = nil,
+        from oldId: String, to newId: String, hexId: String? = nil, running: Bool = false,
         move: ((String, String) async throws -> Void)? = nil,
         _ rename: () async throws -> Void
     ) async throws {
@@ -1601,7 +1623,7 @@ struct ClientContainerService: ClientContainerProtocol {
             throw error
         }
         await store.release(name: newId)
-        await NativeIdStores.rename(from: oldId, to: newId, hexId: hexId)
+        await NativeIdStores.rename(from: oldId, to: newId, hexId: hexId, running: running)
     }
 
     /// container's rename errors as `ClientContainerError`.
@@ -1610,8 +1632,7 @@ struct ClientContainerService: ClientContainerProtocol {
         switch error.code {
         case .notFound: return ClientContainerError.notFound(id: oldId)
         case .exists: return ClientContainerError.nameConflict(newId)
-        case .invalidState: return ClientContainerError.renameRequiresStopped(id: oldId)
-        case .invalidArgument: return ClientContainerError.conflict(id: oldId, reason: error.message)
+        case .invalidState, .invalidArgument, .unsupported: return ClientContainerError.conflict(id: oldId, reason: error.message)
         default: return error
         }
     }

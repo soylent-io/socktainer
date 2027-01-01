@@ -506,12 +506,14 @@ struct ExecRoute: RouteCollection {
 
                 let process: ClientProcess
                 do {
-                    process = try await ContainerClient().createProcess(
-                        containerId: container.id,
-                        processId: UUID().uuidString.lowercased(),
-                        configuration: processConfig,
-                        stdio: [nil, nil, nil]
-                    )
+                    process = try await client.holding(container) { nativeId in
+                        try await ContainerClient().createProcess(
+                            containerId: nativeId,
+                            processId: UUID().uuidString.lowercased(),
+                            configuration: processConfig,
+                            stdio: [nil, nil, nil]
+                        )
+                    }
                     try await process.start()
                 } catch {
                     // The exec was marked started; if creating/starting the
@@ -600,12 +602,14 @@ struct ExecRoute: RouteCollection {
                     let process: ClientProcess
                     do {
                         process = try await pipes.handOff { stdio in
-                            try await ContainerClient().createProcess(
-                                containerId: container.id,
-                                processId: UUID().uuidString.lowercased(),
-                                configuration: processConfig,
-                                stdio: stdio
-                            )
+                            try await client.holding(container) { nativeId in
+                                try await ContainerClient().createProcess(
+                                    containerId: nativeId,
+                                    processId: UUID().uuidString.lowercased(),
+                                    configuration: processConfig,
+                                    stdio: stdio
+                                )
+                            }
                         }
                     } catch {
                         await ExecManager.shared.setExitCode(id: execId, code: -1)
@@ -783,12 +787,14 @@ struct ExecRoute: RouteCollection {
                 let process: ClientProcess
                 do {
                     process = try await pipes.handOff { stdio in
-                        try await ContainerClient().createProcess(
-                            containerId: container.id,
-                            processId: UUID().uuidString.lowercased(),
-                            configuration: processConfig,
-                            stdio: stdio
-                        )
+                        try await client.holding(container) { nativeId in
+                            try await ContainerClient().createProcess(
+                                containerId: nativeId,
+                                processId: UUID().uuidString.lowercased(),
+                                configuration: processConfig,
+                                stdio: stdio
+                            )
+                        }
                     }
                 } catch {
                     await ExecManager.shared.setExitCode(id: execId, code: -1)

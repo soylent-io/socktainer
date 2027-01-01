@@ -89,5 +89,5 @@ actor ContainerInfoCache {
 }
 
 extension ContainerInfoCache: NativeIdKeyed {
-    func renameNativeId(from oldId: String, to newId: String) { move(nativeId: oldId, to: newId) }
+    func renameNativeId(from oldId: String, to newId: String, running: Bool) { move(nativeId: oldId, to: newId) }
 }

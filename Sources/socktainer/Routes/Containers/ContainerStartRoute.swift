@@ -155,7 +155,6 @@ extension ContainerStartRoute {
                 nativeId: started.id,
                 eventId: eventId,
                 image: started.configuration.image.reference,
-                name: started.id,
                 labels: labels,
                 ip: containerIP,
                 refreshCache: false,
@@ -196,7 +195,6 @@ extension ContainerStartRoute {
         nativeId: String,
         eventId: String,
         image: String,
-        name: String,
         labels: [String: String],
         broadcaster: EventBroadcaster,
         dnsServer: SocktainerDNSServer?,
@@ -210,14 +208,21 @@ extension ContainerStartRoute {
         runEpoch: Int
     ) {
         Task.detached {
-            defer { Task { await ContainerRestartState.shared.endWatchingExit(id: nativeId) } }
             let startedAt = Date()
 
             // Await the authoritative exit code recorded by the start() background waiter
             // once the init process exits. Using the store's continuation-based wait (rather
             // than client.wait's timed grace-poll) means the die event always carries the
             // real code, even under load — no `?? 0` fallback race.
-            let code = await ContainerExitCodeStore.shared.waitForCode(id: nativeId)
+            let code = await ContainerExitCodeStore.shared.waitForCode(id: nativeId, hexId: eventId)
+            var nativeId = await RenameExclusion.shared.holding(eventId, nativeId: nativeId)
+            defer { RenameExclusion.shared.releaseExited(eventId) }
+            // A rename may pass meanwhile: the container may still run, or run again.
+            func sleep(nanoseconds: UInt64) async {
+                RenameExclusion.shared.release(eventId)
+                try? await Task.sleep(nanoseconds: nanoseconds)
+                nativeId = await RenameExclusion.shared.holding(eventId, nativeId: nativeId)
+            }
 
             // A redundant /start also arms a second observer on this nativeId; bail before a
             // stale one broadcasts its own "die" for an exit the current observer already owns.
@@ -274,7 +279,7 @@ extension ContainerStartRoute {
                     guard await ContainerRestartState.shared.observes(id: nativeId, generation: generation) else {
                         return
                     }
-                    try? await Task.sleep(nanoseconds: probeInterval)
+                    await sleep(nanoseconds: probeInterval)
                     guard await ContainerRestartState.shared.observes(id: nativeId, generation: generation) else {
                         return
                     }
@@ -323,7 +328,7 @@ extension ContainerStartRoute {
                 ]
                 let dieEvent = DockerEvent.simpleEvent(
                     id: eventId, type: "container", status: "die",
-                    image: image, name: name, labels: labels, extraAttributes: extraAttributes
+                    image: image, name: nativeId, labels: labels, extraAttributes: extraAttributes
                 )
                 await broadcaster.broadcast(dieEvent)
             }
@@ -371,7 +376,7 @@ extension ContainerStartRoute {
             await ContainerRestartState.shared.markPendingRestart(id: nativeId)
             let backoffDelay = await ContainerRestartState.shared.nextBackoffDelayNanoseconds(
                 id: nativeId, ranAtLeast10Seconds: executionDuration >= 10)
-            try? await Task.sleep(nanoseconds: backoffDelay)
+            await sleep(nanoseconds: backoffDelay)
 
             guard await ContainerRestartState.shared.isCurrent(id: nativeId, generation: generation) else {
                 await ContainerRestartState.shared.clearPendingRestart(id: nativeId)
@@ -454,7 +459,6 @@ extension ContainerStartRoute {
                 nativeId: nativeId,
                 eventId: eventId,
                 image: image,
-                name: name,
                 labels: labels,
                 ip: ContainerStartRoute.dnsAttachmentIP(in: restartedSnapshot),
                 refreshCache: restartedSnapshot != nil,
@@ -471,7 +475,7 @@ extension ContainerStartRoute {
                 await VolumeMountEvents.broadcastMounts(for: snap, containerId: eventId, broadcaster: broadcaster)
             }
             await broadcaster.broadcast(
-                DockerEvent.simpleEvent(id: eventId, type: "container", status: "start", image: image, name: name, labels: labels)
+                DockerEvent.simpleEvent(id: eventId, type: "container", status: "start", image: image, name: nativeId, labels: labels)
             )
             if stopAfterStart {
                 try? await client.stop(id: nativeId, signal: nil, timeout: nil)
@@ -721,7 +725,6 @@ extension ContainerStartRoute {
         nativeId: String,
         eventId: String,
         image: String,
-        name: String,
         labels: [String: String],
         ip: String?,
         refreshCache: Bool,
@@ -744,10 +747,9 @@ extension ContainerStartRoute {
         // this reservation, keeping the obligation on the observer that stays current.
         await DieEventOwnership.shared.reserveForStart(id: nativeId, epoch: runEpoch, generation: generation)
 
-        // Until the observer ends, a rename waits: it holds the native id.
-        await ContainerRestartState.shared.beginWatchingExit(id: nativeId)
+        await ContainerRestartState.shared.beginWatchingExit(hexId: eventId)
         ContainerStartRoute.observeExit(
-            nativeId: nativeId, eventId: eventId, image: image, name: name, labels: labels,
+            nativeId: nativeId, eventId: eventId, image: image, labels: labels,
             broadcaster: broadcaster, dnsServer: dnsServer, healthManager: healthManager,
             restartPolicy: restartPolicy, client: client, logger: logger, generation: generation,
             runEpoch: runEpoch
@@ -795,24 +797,7 @@ extension ContainerStartRoute {
             let snapshot = startedSnapshot,
             !ClientContainerService.isDNSSidecar(snapshot)
         {
-            // Register on every network that has a DNS forwarder sidecar — same reserved set
-            // as sidecarNetwork. On reserved networks (default/bridge/host/none) there is no
-            // forwarder so any registration would be unreachable; skip entirely if none of the
-            // container's attachments qualify, rather than falling back to the first attachment.
-            let cidrs = ContainerStartRoute.dnsAttachmentCIDRs(in: snapshot)
-            if !cidrs.isEmpty {
-                // The container name on every network; endpoint aliases and the Compose
-                // service name only on the networks they were given for (#579); the
-                // project-qualified "service.project" on every network.
-                ContainerStartRoute.registerDNSNames(container: snapshot, dnsServer: dnsServer, logger: logger)
-                let connected = ConnectedNetworkAliases.shared.all(nativeId: snapshot.id)
-                if !connected.isEmpty, let primary = ContainerStartRoute.dnsAttachmentIP(in: snapshot) {
-                    ConnectedNetworkAliases.shared.setOwner(nativeId: snapshot.id, ip: primary)
-                }
-                for name in connected {
-                    dnsServer.register(hostname: name, ips: cidrs, container: snapshot.id)
-                }
-            }
+            ContainerStartRoute.registerAllDNSNames(container: snapshot, dnsServer: dnsServer, logger: logger)
         }
 
         // Kick off the healthcheck probe loop if a healthcheck label is set.
@@ -829,6 +814,26 @@ extension ContainerStartRoute {
         }
 
         return startedSnapshot
+    }
+
+    /// Registers the container name on every network; endpoint aliases and the Compose service name
+    /// only on the networks they were given for (#579); the project-qualified "service.project"
+    /// and the aliases of a network connect on every network.
+    static func registerAllDNSNames(container: ContainerSnapshot, dnsServer: SocktainerDNSServer, logger: Logger) {
+        // Register on every network that has a DNS forwarder sidecar — same reserved set
+        // as sidecarNetwork. On reserved networks (default/bridge/host/none) there is no
+        // forwarder so any registration would be unreachable; skip entirely if none of the
+        // container's attachments qualify, rather than falling back to the first attachment.
+        let cidrs = dnsAttachmentCIDRs(in: container)
+        guard !cidrs.isEmpty else { return }
+        registerDNSNames(container: container, dnsServer: dnsServer, logger: logger)
+        let connected = ConnectedNetworkAliases.shared.all(nativeId: container.id)
+        if !connected.isEmpty, let primary = dnsAttachmentIP(in: container) {
+            ConnectedNetworkAliases.shared.setOwner(nativeId: container.id, ip: primary)
+        }
+        for name in connected {
+            dnsServer.register(hostname: name, ips: cidrs, container: container.id)
+        }
     }
 
     static func ensureDNSSidecarBeforeStart(for container: ContainerSnapshot, req: Request) async {

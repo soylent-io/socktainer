@@ -979,7 +979,7 @@ struct ContainerLifecycleTests {
         let stopped = try makeContainerSnapshot(nativeId: id, ip: "192.168.65.120", network: "default", labels: [:], status: .stopped)
         let broadcaster = EventBroadcaster()
         await ContainerStartRoute.armRestartObserver(
-            nativeId: id, eventId: "\(id)-hex", image: "image", name: id, labels: [:], ip: nil, refreshCache: false, restartPolicy: nil,
+            nativeId: id, eventId: "\(id)-hex", image: "image", labels: [:], ip: nil, refreshCache: false, restartPolicy: nil,
             generation: run, runEpoch: await DieEventOwnership.shared.beginRun(id: id), broadcaster: broadcaster, dnsServer: nil,
             healthManager: nil, client: StaticSnapshotClientMock(snapshot: stopped), logger: Logger(label: "test"))
         try #require(try await pollUntil(timeoutSeconds: 30) { await codes.isAwaited(id: id) })

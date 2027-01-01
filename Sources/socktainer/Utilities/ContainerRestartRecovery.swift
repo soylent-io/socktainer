@@ -1,4 +1,5 @@
 import ContainerResource
+import ContainerizationError
 import Logging
 
 /// Restores only instances that Socktainer owns or that explicitly opted into a
@@ -269,7 +270,7 @@ enum ContainerRestartRecovery {
     ) async {
         await ContainerStartRoute.armRestartObserver(
             nativeId: container.id, eventId: DockerContainerID.hexId(for: container),
-            image: container.configuration.image.reference, name: container.id,
+            image: container.configuration.image.reference,
             labels: LabelNormalization.restore(container.configuration.labels),
             ip: ContainerStartRoute.dnsAttachmentIP(in: container), refreshCache: true,
             restartPolicy: policy, generation: generation, runEpoch: runEpoch,
@@ -278,33 +279,49 @@ enum ContainerRestartRecovery {
         )
     }
 
+    /// Waits for the exit, again when the API server crashed meanwhile, which the container survives.
+    static func exitCode(
+        nativeId: String, hexId: String, retryDelay: Duration = .seconds(1), waitForExit: ExitWaiter
+    ) async throws -> Int32 {
+        for _ in 0..<5 {
+            do {
+                return try await waitForExit(NativeIdStores.nativeId(nativeId, hexId: hexId))
+            } catch  where ContainerizationError.hasCode(.interrupted, in: error) {
+                try await Task.sleep(for: retryDelay)
+            }
+        }
+        return try await waitForExit(NativeIdStores.nativeId(nativeId, hexId: hexId))
+    }
+
     static func observeExistingProcess(
         nativeId: String, hexId: String, codeGeneration: Int,
         logger: Logger, waitForExit: @escaping ExitWaiter
     ) -> Task<Void, Never> {
         Task {
-            let code: Int32
+            var code = ContainerExitCodeStore.waitFailureSentinel
             do {
                 try Task.checkCancellation()
-                code = try await waitForExit(nativeId)
+                let exited = try await exitCode(nativeId: nativeId, hexId: hexId, waitForExit: waitForExit)
                 try Task.checkCancellation()
-                guard code >= 0 else { throw RecoveryError.invalidExitCode }
+                guard exited >= 0 else { throw RecoveryError.invalidExitCode }
+                code = exited
             } catch {
                 if Task.isCancelled {
                     logger.debug("restart-recovery: cancelled exit wait for \(nativeId)")
                 } else {
                     logger.error("restart-recovery: exit wait failed for \(nativeId): \(error)")
                 }
-                // Apple discards historical init exit codes after teardown. Retrying
-                // by container name could observe a different run, so fail visibly.
+                // Apple discards historical init exit codes after teardown. Retrying any
+                // other failure could observe a different run, so fail visibly.
                 // Cancellation also wakes the armed observer; otherwise its checked
                 // continuation would outlive the only producer that could resume it.
-                await ContainerExitCodeStore.shared.set(
-                    id: nativeId, code: ContainerExitCodeStore.waitFailureSentinel, generation: codeGeneration)
-                return
             }
+            let nativeId = await RenameExclusion.shared.holding(hexId, nativeId: nativeId)
+            defer { RenameExclusion.shared.release(hexId) }
             // A newer run's record is not this run's to change.
-            guard await ContainerExitCodeStore.shared.set(id: nativeId, code: code, generation: codeGeneration) else { return }
+            guard await ContainerExitCodeStore.shared.set(id: nativeId, code: code, generation: codeGeneration),
+                code != ContainerExitCodeStore.waitFailureSentinel
+            else { return }
             // Commit the real final exit code durably: the recovery decision for a
             // stopped instance needs it to survive this daemon. A failed write only
             // degrades a later recovery to a conservative skip, never to a restart

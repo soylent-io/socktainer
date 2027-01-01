@@ -28,10 +28,10 @@ enum ContainerProcessExitMonitor {
         outputFlushGraceNs: UInt64 = ContainerProcessExitMonitor.outputFlushGraceNs,
         exitCodeRetryDelayNs: UInt64 = 100_000_000
     ) async -> Int32 {
-        // Until it ends, a rename waits: it holds the native id.
-        await ContainerRestartState.shared.beginWatchingExit(id: nativeId)
-        defer { Task { await ContainerRestartState.shared.endWatchingExit(id: nativeId) } }
+        await ContainerRestartState.shared.beginWatchingExit(hexId: hexId)
         let code = await ContainerExitCodeStore.resolveExitCode(retryDelayNs: exitCodeRetryDelayNs, wait: wait)
+        let nativeId = await RenameExclusion.shared.holding(hexId, nativeId: nativeId)
+        defer { RenameExclusion.shared.releaseExited(hexId) }
         await ProcessRegistry.shared.remove(id: nativeId)
 
         // Claim before the flush grace: the start-route observer reserves the run when

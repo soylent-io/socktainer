@@ -13,7 +13,8 @@ struct ContainerStatsRoute: RouteCollection {
     init(
         client: ClientContainerProtocol,
         sample: @escaping @Sendable (String) async throws -> ContainerResource.ContainerStats = {
-            try await ContainerClient().stats(id: $0)
+            let id = $0
+            return try await ReconnectingContainerClient().withClient { try await $0.stats(id: id) }
         },
         sampleInterval: Duration = .seconds(1)
     ) {
@@ -62,17 +63,18 @@ extension ContainerStatsRoute {
             // before the first), so a paused container reads as idle, as in moby, instead of
             // ending the stream.
             let lastSample = LastStatsSample()
-            let sampleOrLast: @Sendable (String) async throws -> ContainerResource.ContainerStats = { id in
+            let sampleOrLast: @Sendable () async throws -> ContainerResource.ContainerStats = {
                 do {
-                    let current = try await sample(id)
+                    let current = try await NativeIdStores.following(nativeId, hexId: dockerId, sample)
                     await lastSample.set(current)
                     return current
                 } catch {
+                    let id = NativeIdStores.nativeId(nativeId, hexId: dockerId)
                     guard (try? await client.getContainer(id: id))?.status == .paused else { throw error }
                     return await lastSample.value ?? .idle(id: id)
                 }
             }
-            let name = "/" + container.id
+            let name: @Sendable () -> String = { "/" + NativeIdStores.nativeId(nativeId, hexId: dockerId) }
 
             var headers = HTTPHeaders()
             headers.add(name: "Content-Type", value: "application/json")
@@ -82,7 +84,7 @@ extension ContainerStatsRoute {
                     defer { _ = writer.write(.end) }
 
                     do {
-                        var prevSample = try await sampleOrLast(nativeId)
+                        var prevSample = try await sampleOrLast()
                         var prevRead = Date()
 
                         if stream {
@@ -90,10 +92,10 @@ extension ContainerStatsRoute {
                             // until the client disconnects or the container stops.
                             while true {
                                 try await Task.sleep(for: sampleInterval)
-                                guard let currSample = try? await sampleOrLast(nativeId) else { break }
+                                guard let currSample = try? await sampleOrLast() else { break }
                                 let currRead = Date()
                                 let stats = RESTContainerStats.build(
-                                    id: dockerId, name: name, prev: prevSample, curr: currSample,
+                                    id: dockerId, name: name(), prev: prevSample, curr: currSample,
                                     prevRead: prevRead, currRead: currRead)
                                 if let data = try? JSONEncoder().encode(stats) {
                                     var buf = sharedAllocator.buffer(capacity: data.count + 1)
@@ -115,10 +117,10 @@ extension ContainerStatsRoute {
                             // One-shot mode: take two samples one interval apart to get a
                             // CPU delta, then return a single JSON object and close.
                             try await Task.sleep(for: sampleInterval)
-                            guard let currSample = try? await sampleOrLast(nativeId) else { return }
+                            guard let currSample = try? await sampleOrLast() else { return }
                             let currRead = Date()
                             let stats = RESTContainerStats.build(
-                                id: dockerId, name: name, prev: prevSample, curr: currSample,
+                                id: dockerId, name: name(), prev: prevSample, curr: currSample,
                                 prevRead: prevRead, currRead: currRead)
                             if let data = try? JSONEncoder().encode(stats) {
                                 var buf = sharedAllocator.buffer(capacity: data.count)

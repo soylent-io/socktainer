@@ -61,5 +61,5 @@ final class ConnectedNetworkAliases: @unchecked Sendable {
 }
 
 extension ConnectedNetworkAliases: NativeIdKeyed {
-    func renameNativeId(from oldId: String, to newId: String) async { move(from: oldId, to: newId) }
+    func renameNativeId(from oldId: String, to newId: String, running: Bool) async { move(from: oldId, to: newId) }
 }

@@ -51,7 +51,7 @@ struct ContainerPauseRoute: RouteCollection {
                 throw Abort(.internalServerError, reason: "Cannot \(action) container \(hexId): \(error)")
             }
 
-            if pause { await req.application.storage[HealthCheckManagerKey.self]?.recordPause(containerId: container.id) }
+            if pause { await req.application.storage[HealthCheckManagerKey.self]?.recordPause(containerId: NativeIdStores.nativeId(container.id, hexId: hexId)) }
             await req.application.storage[EventBroadcasterKey.self]?.broadcast(DockerEvent.containerEvent(action, container: container))
             return Response(status: .noContent)
         }

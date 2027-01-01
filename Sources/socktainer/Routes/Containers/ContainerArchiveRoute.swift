@@ -54,9 +54,10 @@ struct ContainerArchiveRoute: RouteCollection {
             let query = try req.query.decode(ContainerArchiveGetQuery.self)
 
             // Verify container exists
-            guard let container = try await containerClient.getContainer(id: id) else {
+            guard let (container, heldKey) = try await containerClient.getContainerHeld(id: id) else {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             }
+            defer { RenameExclusion.shared.release(heldKey) }
 
             do {
                 let (tarData, stat) = try await archiveClient.getArchive(container: container, path: query.path)
@@ -119,10 +120,10 @@ struct ContainerArchiveRoute: RouteCollection {
             let query = try req.query.decode(ContainerArchivePutQuery.self)
 
             // Verify container exists
-            guard let container = try await containerClient.getContainer(id: id) else {
+            guard let found = try await containerClient.getContainer(id: id) else {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             }
-            if Self.isOnReadOnlyRootfs(query.path, in: container) {
+            if Self.isOnReadOnlyRootfs(query.path, in: found) {
                 // moby's wording (errdefs.InvalidParameter): refused up front rather than failing mid-extraction with a 500.
                 throw Abort(.badRequest, reason: "container rootfs is marked read-only")
             }
@@ -167,6 +168,12 @@ struct ContainerArchiveRoute: RouteCollection {
             guard totalBytesWritten > 0 else {
                 throw Abort(.badRequest, reason: "Request body is required")
             }
+
+            // Held only now: the upload may take long.
+            guard let (container, heldKey) = try await containerClient.getContainerHeld(id: DockerContainerID.hexId(for: found)) else {
+                throw Abort(.notFound, reason: "No such container: \(id)")
+            }
+            defer { RenameExclusion.shared.release(heldKey) }
 
             do {
                 try await archiveClient.putArchive(
@@ -215,9 +222,10 @@ struct ContainerArchiveRoute: RouteCollection {
             let query = try req.query.decode(ContainerArchiveGetQuery.self)
 
             // Verify container exists
-            guard let container = try await containerClient.getContainer(id: id) else {
+            guard let (container, heldKey) = try await containerClient.getContainerHeld(id: id) else {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             }
+            defer { RenameExclusion.shared.release(heldKey) }
 
             do {
                 let stat = try await archiveClient.statPath(container: container, path: query.path)

@@ -14,6 +14,8 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
+import ContainerAPIClient
+import ContainerResource
 import ContainerizationError
 
 /// Wraps a client whose underlying XPC connection can go stale.
@@ -64,5 +66,17 @@ actor ReconnectingContainerClient<Client: Sendable> {
     /// `.interrupted` anywhere in the chain: `ContainerClient` wraps the XPC-layer error.
     private static func isStaleConnection(_ error: ContainerizationError) -> Bool {
         ContainerizationError.hasCode(.interrupted, in: error)
+    }
+}
+
+extension ReconnectingContainerClient where Client == ContainerClient {
+    init() { self.init(makeClient: { ContainerClient() }) }
+
+    /// The status of a container something follows, by the name it has now, also across a crash of
+    /// the API server; nil if it is gone.
+    func status(of container: ContainerSnapshot) async -> RuntimeStatus? {
+        try? await NativeIdStores.following(container.id, hexId: DockerContainerID.hexId(for: container)) { id in
+            try await self.withClient { try await $0.get(id: id) }.status
+        }
     }
 }

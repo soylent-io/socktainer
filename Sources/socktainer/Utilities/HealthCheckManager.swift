@@ -26,6 +26,13 @@ typealias HealthProbe = @Sendable (_ containerId: String, _ cmd: [String], _ tim
 /// label (`socktainer.healthcheck`) on the container, so the manager can
 /// rebuild the loop on each start without holding pre-start state itself.
 actor HealthCheckManager {
+    /// The probe loop of a container, whose name a rename changes.
+    private final class Loop {
+        var containerId: String
+        var task: Task<Void, Never>?
+        init(containerId: String) { self.containerId = containerId }
+    }
+
     static let healthcheckLabel = "socktainer.healthcheck"
 
     // Docker's documented defaults when the field is absent from the request.
@@ -47,7 +54,7 @@ actor HealthCheckManager {
     /// frozen VM's timeout, not the container's health. Probes of a paused container are
     /// skipped (`pausedProbe`) and the status kept, as in moby.
     private var pauses: [String: Int] = [:]
-    private var tasks: [String: Task<Void, Never>] = [:]
+    private var loops: [String: Loop] = [:]
     private var logs: [String: [HealthLogEntry]] = [:]  // ring buffer, max 5 entries per container
     private let log = Logger(label: "socktainer.healthcheck")
     private let probe: HealthProbe
@@ -78,30 +85,38 @@ actor HealthCheckManager {
     /// test is disabled (`NONE`, empty, or bare `CMD` with no arguments).
     func start(containerId: String, config: HealthcheckConfig) {
         guard Self.parseTest(config.Test) != nil else { return }
-        guard tasks[containerId] == nil else { return }
+        guard loops[containerId] == nil else { return }
         statuses[containerId] = ContainerHealth(Status: "starting", FailingStreak: 0, Log: [])
         pauses.removeValue(forKey: containerId)
-        let task = Task { [self] in
-            await self.runLoop(containerId: containerId, config: config)
+        let loop = Loop(containerId: containerId)
+        loops[containerId] = loop
+        loop.task = Task { [self] in
+            await self.runLoop(loop, config: config)
         }
-        tasks[containerId] = task
         log.info("[healthcheck] started for \(containerId)")
     }
 
     /// Stop the healthcheck loop for a container.
     func stop(containerId: String) {
-        tasks.removeValue(forKey: containerId)?.cancel()
+        loops.removeValue(forKey: containerId)?.task?.cancel()
         statuses.removeValue(forKey: containerId)
         logs.removeValue(forKey: containerId)
         pauses.removeValue(forKey: containerId)
     }
 
-    /// A stopped container renamed: its last status and log go with it, and its loop
-    /// stops, so a new container under the old name starts its own. Its next start
-    /// starts one under the new name.
-    func rename(from oldId: String, to newId: String) {
+    /// Its last status and log go with a renamed container. The loop of a running one goes on;
+    /// that of a stopped one stops, and its next start starts one under the new name.
+    func rename(from oldId: String, to newId: String, running: Bool) {
         guard oldId != newId else { return }
-        tasks.removeValue(forKey: oldId)?.cancel()
+        let loop = loops.removeValue(forKey: oldId)
+        if running {
+            loop?.containerId = newId
+            // One left by an earlier container of the name.
+            loops.removeValue(forKey: newId)?.task?.cancel()
+            loops[newId] = loop
+        } else {
+            loop?.task?.cancel()
+        }
         statuses[newId] = statuses.removeValue(forKey: oldId)
         logs[newId] = logs.removeValue(forKey: oldId)
         pauses.removeValue(forKey: oldId)
@@ -127,7 +142,7 @@ actor HealthCheckManager {
     // MARK: - Private
 
     private func updateStatus(id: String, health: ContainerHealth, logEntry: HealthLogEntry? = nil) {
-        guard tasks[id] != nil else { return }  // already stopped
+        guard loops[id] != nil else { return }  // already stopped
         let previous = statuses[id]?.Status
         statuses[id] = health
         if let entry = logEntry {
@@ -154,11 +169,7 @@ actor HealthCheckManager {
         pauses[containerId, default: 0] += 1
     }
 
-    private func isActive(id: String) -> Bool {
-        tasks[id] != nil
-    }
-
-    private func runLoop(containerId: String, config: HealthcheckConfig) async {
+    private func runLoop(_ loop: Loop, config: HealthcheckConfig) async {
         // Intervals on the Docker API are nanoseconds.
         let startPeriodNs = UInt64(max(config.StartPeriod ?? 0, 0))
         let configIntervalNs = config.Interval.map { UInt64(max($0, 0)) } ?? Self.defaultIntervalNs
@@ -178,7 +189,8 @@ actor HealthCheckManager {
         var failingStreak = 0
 
         while !Task.isCancelled {
-            guard isActive(id: containerId) else { return }
+            var containerId = loop.containerId
+            guard loops[containerId] === loop else { return }
 
             let pausesBefore = pauses[containerId, default: 0]
             let start = Date()
@@ -186,13 +198,16 @@ actor HealthCheckManager {
             let end = Date()
 
             guard !Task.isCancelled else { return }
+            // A probe may have looked for the container under its old name.
+            let renamed = loop.containerId != containerId
             let pausedMeanwhile = pauses[containerId, default: 0] != pausesBefore
-            if exitCode == Self.pausedProbe || (pausedMeanwhile && exitCode != 0) {
+            if exitCode == Self.pausedProbe || ((pausedMeanwhile || renamed) && exitCode != 0) {
                 let stillStarting = startDeadline.map { Date() < $0 } ?? false
                 try? await Task.sleep(nanoseconds: stillStarting ? startIntervalNs : intervalNs)
                 continue
             }
 
+            containerId = loop.containerId
             let entry = HealthLogEntry(
                 Start: Self.formatISO8601(start),
                 End: Self.formatISO8601(end),
@@ -351,5 +366,5 @@ actor HealthCheckManager {
 }
 
 extension HealthCheckManager: NativeIdKeyed {
-    func renameNativeId(from oldId: String, to newId: String) { rename(from: oldId, to: newId) }
+    func renameNativeId(from oldId: String, to newId: String, running: Bool) { rename(from: oldId, to: newId, running: running) }
 }

@@ -140,17 +140,19 @@ final class SocktainerDNSServer: @unchecked Sendable {
     /// Unregisters the addresses `hostname` holds for the container whose first registered
     /// address is `expectedIP` — atomically, so a concurrent re-registration between a
     /// caller's ownership check and its unregister call can't be dropped. Addresses
-    /// registered by another container under the same name are left untouched.
-    func unregisterIfOwned(hostname: String, expectedIP: String) {
+    /// registered by another container under the same name are left untouched. Returns whether it held any.
+    @discardableResult
+    func unregisterIfOwned(hostname: String, expectedIP: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let key = Self.normalize(hostname)
-        guard let expected = Self.parseIPv4(expectedIP), var routes = entries[key] else { return }
+        guard let expected = Self.parseIPv4(expectedIP), var routes = entries[key] else { return false }
         let before = routes.count
         routes.removeAll { $0.owner == expected }
-        guard routes.count != before else { return }
+        guard routes.count != before else { return false }
         entries[key] = routes.isEmpty ? nil : routes
         log.info("[dns] unregistered \(key)")
+        return true
     }
 
     /// One address per hostname, the first registered. Used for env-var rewriting at

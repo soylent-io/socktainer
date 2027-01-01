@@ -159,15 +159,22 @@ extension CommitRoute {
         let tag = query.tag ?? ""
         try ImageCreateRoute.validateReference(repo: repo, tag: tag)
 
-        let resolved: ContainerSnapshot?
+        let resolved: (container: ContainerSnapshot, key: String)?
         do {
-            resolved = try await containerClient.getContainer(id: reference)
+            resolved = try await containerClient.getContainerHeld(id: reference)
         } catch ClientContainerError.ambiguousId(let reference, let matches) {
             throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matches.joined(separator: ", "))")
         }
-        guard let container = resolved else {
+        guard let (container, heldKey) = resolved else {
             throw Abort(.notFound, reason: "No such container: \(reference)")
         }
+        var held = true
+        // The export reads the container; the import doesn't, and may take long.
+        func release() {
+            if held { RenameExclusion.shared.release(heldKey) }
+            held = false
+        }
+        defer { release() }
         guard let appSupportUrl = req.application.storage[AppleContainerAppSupportUrlKey.self] else {
             throw Abort(.internalServerError, reason: "AppleContainerAppSupportUrl not configured")
         }
@@ -198,6 +205,7 @@ extension CommitRoute {
             throw error.exportAbort(action: "committing", container: reference)
         }
         defer { try? FileManager.default.removeItem(at: tarPath) }
+        release()
 
         let imageReference: String?
         let digest: String

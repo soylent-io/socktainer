@@ -369,7 +369,7 @@ struct ContainerStartFailureAutoRemoveTests {
         let events = await broadcaster.stream()
 
         ContainerStartRoute.observeExit(
-            nativeId: nativeId, eventId: oldHex, image: "alpine", name: nativeId, labels: [:], broadcaster: broadcaster,
+            nativeId: nativeId, eventId: oldHex, image: "alpine", labels: [:], broadcaster: broadcaster,
             dnsServer: nil, healthManager: nil, restartPolicy: nil, client: StaticSnapshotClientMock(snapshot: container),
             logger: Logger(label: "test"), generation: generation, runEpoch: run)
         await ContainerExitCodeStore.shared.set(id: nativeId, code: 0)

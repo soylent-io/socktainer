@@ -250,15 +250,15 @@ struct ClientArchiveServiceFlushBreakerTests {
         }
         #expect(finished)
         #expect(calls.count == 1)
-        #expect(breaker.isTripped(containerId: "web"))
+        #expect(breaker.isTripped(containerId: DockerContainerID.hexId(for: running)))
 
         stuck.release()
         let clock = ContinuousClock()
         let deadline = clock.now + .seconds(30)
-        while breaker.isTripped(containerId: "web") && clock.now < deadline {
+        while breaker.isTripped(containerId: DockerContainerID.hexId(for: running)) && clock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(!breaker.isTripped(containerId: "web"), "the returned flush did not untrip the container")
+        #expect(!breaker.isTripped(containerId: DockerContainerID.hexId(for: running)), "the returned flush did not untrip the container")
 
         _ = try await service.statPath(container: running, path: "/hello.txt")
         #expect(calls.count == 2)
@@ -292,8 +292,8 @@ struct ClientArchiveServiceFlushBreakerTests {
         }
 
         #expect(finished)
-        #expect(breaker.isTripped(containerId: "web"))
-        #expect(!breaker.isTripped(containerId: "api"))
+        #expect(breaker.isTripped(containerId: DockerContainerID.hexId(for: web)))
+        #expect(!breaker.isTripped(containerId: DockerContainerID.hexId(for: api)))
         #expect(calls.count(of: "web") == 1)
         #expect(calls.count(of: "api") == 3)
     }
@@ -332,7 +332,7 @@ struct ClientArchiveServiceFlushBreakerTests {
 
         #expect(finished, "the reads waited on a flush that never returns")
         #expect(counts.values == [1, 2, 3])
-        #expect(breaker.isTripped(containerId: "web"))
+        #expect(breaker.isTripped(containerId: DockerContainerID.hexId(for: running)))
     }
 
     @Test("a container restarted with the same id flushes again once its trip expires")
@@ -343,13 +343,13 @@ struct ClientArchiveServiceFlushBreakerTests {
         let calls = fixture.flushCalls
         let clock = ManualClock()
         let breaker = GuestFlushBreaker(reArmInterval: .seconds(60), now: clock.now)
+        let running = fixture.makeContainer(id: "web", status: .running)
         // The earlier guest's sync never returned and never will.
-        let orphan = try #require(breaker.begin(containerId: "web"))
+        let orphan = try #require(breaker.begin(containerId: DockerContainerID.hexId(for: running)))
         #expect(breaker.abandon(orphan))
         let service = fixture.service(flushTimeout: .seconds(60), breaker: breaker) { container in
             calls.record(container.id)
         }
-        let running = fixture.makeContainer(id: "web", status: .running)
 
         _ = try await service.statPath(container: running, path: "/hello.txt")
         #expect(calls.count == 0)
@@ -357,7 +357,7 @@ struct ClientArchiveServiceFlushBreakerTests {
         clock.advance(by: .seconds(60))
         _ = try await service.statPath(container: running, path: "/hello.txt")
         #expect(calls.count == 1)
-        #expect(!breaker.isTripped(containerId: "web"), "a probe that returned did not untrip the container")
+        #expect(!breaker.isTripped(containerId: DockerContainerID.hexId(for: running)), "a probe that returned did not untrip the container")
 
         _ = try await service.getArchive(container: running, path: "/hello.txt")
         #expect(calls.count == 2)

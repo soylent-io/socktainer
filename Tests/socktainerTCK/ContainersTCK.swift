@@ -83,8 +83,7 @@ struct ContainersTCK {
         }
         try await TCK.withContainer { id in
             try await TCK.check(
-                "CTR-045", .POST, "/containers/{id}/rename", id, query: ["name": TCK.name()], expect: 204,
-                knownIssue: "a container that was started cannot be renamed")
+                "CTR-045", .POST, "/containers/{id}/rename", id, query: ["name": TCK.name()], expect: 204)
             try await TCK.check("CTR-019", .POST, "/containers/{id}/update", id, json: ["RestartPolicy": ["Name": "no"]])
             try await TCK.check("CTR-020", .POST, "/containers/{id}/resize", id, query: ["h": "40", "w": "120"])
         }

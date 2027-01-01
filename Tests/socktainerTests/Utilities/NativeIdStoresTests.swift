@@ -1,5 +1,7 @@
+import ContainerAPIClient
 import ContainerResource
 import ContainerizationError
+import ContainerizationOS
 import Foundation
 import Logging
 import Testing
@@ -22,7 +24,7 @@ struct NativeIdStoresTests {
         await state.markExplicitlyStopped(id: "old")
         let generation = await state.currentGeneration(id: "old")
 
-        await state.renameNativeId(from: "old", to: "new")
+        await state.renameNativeId(from: "old", to: "new", running: false)
 
         #expect(await state.count(id: "new") == 2)
         #expect(await state.consumeExplicitlyStopped(id: "new"))
@@ -38,7 +40,7 @@ struct NativeIdStoresTests {
         let stale = await state.currentGeneration(id: "web")
         await state.reset(id: "web")  // deleted
         await state.reset(id: "x")
-        await state.renameNativeId(from: "x", to: "web")
+        await state.renameNativeId(from: "x", to: "web", running: false)
         #expect(await !state.isCurrent(id: "web", generation: stale))
     }
 
@@ -46,7 +48,7 @@ struct NativeIdStoresTests {
     func dieEventRun() async {
         let ownership = DieEventOwnership()
         let epoch = await ownership.beginRun(id: "old")
-        await ownership.renameNativeId(from: "old", to: "new")
+        await ownership.renameNativeId(from: "old", to: "new", running: false)
         #expect(await !ownership.claimForMonitor(id: "old", epoch: epoch))
         #expect(await ownership.claimForMonitor(id: "new", epoch: epoch))
     }
@@ -64,11 +66,10 @@ struct NativeIdStoresTests {
     }
 
     @Test(
-        "a rename answers at once, without waiting for an exit, for a running or paused container, the same name or a taken one",
+        "a rename answers at once, without waiting for an exit, for a running container without an id seed, the same name or a taken one",
         arguments: [
-            ("c", RuntimeStatus.running, true, "renameRequiresStopped"),
-            ("c", .paused, true, "renameRequiresStopped"),
-            ("c", .running, false, "renameRequiresUnstarted"),
+            ("c", RuntimeStatus.running, false, "renameRequiresUnstarted"),
+            ("c", .paused, false, "renameRequiresUnstarted"),
             ("taken", .stopped, true, "nameConflict"),
             ("same", .stopped, true, ""),
         ])
@@ -128,20 +129,15 @@ struct NativeIdStoresTests {
         #expect(await lookups.value == 2)
     }
 
-    @Test("a rename waiting for an exit answers at once once a concurrent start runs the container")
+    @Test("a rename waiting for an exit goes on once a concurrent start runs the container")
     func renameOfStartedContainer() async throws {
         let lookups = Snapshots([Self.container("c", status: .stopped), Self.container("c", status: .running)])
         let start = ContinuousClock.now
         let timeout: Duration = .seconds(60)
-        await #expect {
-            try await ClientContainerService.admitRename(
-                "c", to: "d", lookup: { _ in await lookups.next() }, admission: VMLifecycleAdmission(limit: 1), timeout: timeout,
-                pollInterval: .milliseconds(10), state: { _ in .handling }, exclusion: RenameExclusion()
-            ) { _ in true }
-        } throws: { error in
-            guard case ClientContainerError.renameRequiresStopped = error else { return false }
-            return true
-        }
+        try await ClientContainerService.admitRename(
+            "c", to: "d", lookup: { _ in await lookups.next() }, admission: VMLifecycleAdmission(limit: 1), timeout: timeout,
+            pollInterval: .milliseconds(10), state: { _ in .handling }, exclusion: RenameExclusion()
+        ) { _ in true }
         // On the lookup that saw it run, not at the timeout.
         #expect(await lookups.remaining == 0)
         #expect(ContinuousClock.now - start < timeout)
@@ -226,25 +222,176 @@ struct NativeIdStoresTests {
         await #expect(throws: ClientContainerError.self) { try await rename(state: { _ in .restartPending }) }
         await #expect(throws: ClientContainerError.self) { try await rename(timeout: .milliseconds(100), state: { _ in .handling }) }
         let restart = ContainerRestartState()
-        await restart.beginWatchingExit(id: "w")
-        #expect(await restart.exitHandling(id: "w") == .handling)
-        await restart.endWatchingExit(id: "w")
-        #expect(await restart.exitHandling(id: "w") == .handled)
+        await restart.beginWatchingExit(hexId: "w-hex")
+        #expect(await restart.exitHandling(id: "w", hexId: "w-hex") == .handling)
+        await restart.endWatchingExit(hexId: "w-hex")
+        #expect(await restart.exitHandling(id: "w", hexId: "w-hex") == .handled)
         await restart.markPendingRestart(id: "w")
-        #expect(await restart.exitHandling(id: "w") == .restartPending)
+        #expect(await restart.exitHandling(id: "w", hexId: "w-hex") == .restartPending)
     }
 
-    @Test("a container being started, or with an attach parked for its start, can't be renamed, as if it ran")
+    @Test("a rename of a running or paused container waits while a stop or an exit holds it", arguments: [RuntimeStatus.running, .paused])
+    func renameOfActiveWaitsForHolder(status: RuntimeStatus) async throws {
+        let active = Self.container("c", status: status)
+        let hexId = DockerContainerID.hexId(for: active)
+        let exclusion = RenameExclusion()
+        let renamed = CallCounter()
+        @Sendable func rename(timeout: Duration) async throws {
+            try await ClientContainerService.admitRename(
+                "c", to: "d", lookup: { $0 == "c" ? active : nil }, admission: VMLifecycleAdmission(limit: 1), timeout: timeout,
+                pollInterval: .milliseconds(10), state: { _ in .handling }, exclusion: exclusion
+            ) { _ in
+                await renamed.increment()
+                return true
+            }
+        }
+        await exclusion.hold(hexId)
+        await #expect(throws: ClientContainerError.self) { try await rename(timeout: .milliseconds(100)) }
+        #expect(await renamed.value == 0)
+        let waiting = Task { try await rename(timeout: .seconds(60)) }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await renamed.value == 0)
+        exclusion.release(hexId)
+        try await waiting.value
+        #expect(await renamed.value == 1)
+    }
+
+    @Test("the process of a running container goes along with a rename, that of a stopped one is dropped", arguments: [true, false])
+    func processFollowsRename(running: Bool) async {
+        let registry = ProcessRegistry()
+        await registry.set(id: "old", process: IdleProcess())
+        await registry.renameNativeId(from: "old", to: "new", running: running)
+        #expect(await registry.get(id: "old") == nil)
+        #expect((await registry.get(id: "new") != nil) == running)
+    }
+
+    @Test("what follows a container goes on under its new name; a failure without a rename is passed on")
+    func followsRename() async throws {
+        struct Gone: Error {}
+        let old = Self.unique("follow")
+        let hexId = "\(old)-hex"
+        await #expect(throws: Gone.self) { try await NativeIdStores.following(old, hexId: hexId) { _ in throw Gone() } }
+        let found = try await NativeIdStores.following(old, hexId: hexId) { id in
+            if id == old {
+                await NativeIdStores.rename(from: old, to: "\(old)-2", hexId: hexId, running: true)
+                throw Gone()
+            }
+            return id
+        }
+        #expect(found == "\(old)-2")
+        #expect(await RenameExclusion.shared.holding(hexId, nativeId: old) == "\(old)-2")
+        RenameExclusion.shared.release(hexId)
+    }
+
+    @Test(
+        "DNS gives a running container's addresses its new name; not one stopped, or started outside socktainer",
+        arguments: [(true, true), (false, true), (true, false)])
+    func dnsFollowsRename(running: Bool, registered: Bool) async throws {
+        let dns = SocktainerDNSServer()
+        if registered { dns.register(hostname: "old", ips: ["10.9.0.5/24"], container: "old") }
+        let renamed = try makeContainerSnapshot(nativeId: "new", ip: "10.9.0.5", network: "net", labels: [:], status: .running)
+        let store = RenamedContainerDNS(dnsServer: dns, logger: Logger(label: "test")) { _ in renamed }
+        await store.renameNativeId(from: "old", to: "new", running: running)
+        #expect(dns.lookupAddress("new", clientIP: [10, 9, 0, 6]) == (running && registered ? [10, 9, 0, 5] : nil))
+        #expect(dns.lookupAddress("old", clientIP: [10, 9, 0, 6]) == (running || !registered ? nil : [10, 9, 0, 5]))
+    }
+
+    @Test("a container renamed again outside socktainer is used, and started, by the name it has now")
+    func outsideRename() async throws {
+        let old = Self.unique("outside")
+        var container = Self.container(old, status: .stopped)
+        let hexId = DockerContainerID.hexId(for: container)
+        await NativeIdStores.rename(from: old, to: "\(old)-2", hexId: hexId, running: false)
+        container.configuration.id = "\(old)-3"
+        let client = LookupClient([container])
+        #expect(try await client.holding(container) { $0 } == "\(old)-3")
+        #expect(NativeIdStores.nativeId(old, hexId: hexId) == "\(old)-2")
+        let now = container
+        let followed = try await NativeIdStores.following("\(old)-3", hexId: hexId, lookup: { _ in now }) { id in
+            guard id == "\(old)-3" else { throw CancellationError() }
+            return id
+        }
+        #expect(followed == "\(old)-3")
+        // Its next run is kept by the new name.
+        _ = await ContainerExitCodeStore.shared.beginLaunch(id: "\(old)-3", hexId: hexId)
+        #expect(NativeIdStores.nativeId(old, hexId: hexId) == "\(old)-3")
+    }
+
+    @Test("another container that took the old name is never used instead")
+    func nameTakenOver() async throws {
+        let old = Self.unique("taken")
+        let container = Self.container(old, status: .running)
+        let hexId = DockerContainerID.hexId(for: container)
+        await NativeIdStores.rename(from: old, to: "\(old)-2", hexId: hexId, running: true)
+        var other = Self.container(old, status: .running)
+        other.configuration.labels[DockerContainerID.idSeedLabel] = "\(old)-other"
+        let taker = other
+        try #require(DockerContainerID.hexId(for: taker) != hexId)
+        await #expect(throws: CancellationError.self) {
+            try await NativeIdStores.following(old, hexId: hexId, lookup: { _ in taker }) { id in
+                if id == old { Issue.record("used the other container") }
+                throw CancellationError()
+            }
+        }
+        // The container is gone: not found, rather than the name recorded.
+        await #expect(throws: ClientContainerError.self) { try await LookupClient([taker]).holding(container) { $0 } }
+    }
+
+    @Test("an exit recorded under the old name ends a wait that came under the new one before the store moved it")
+    func movedExitResumesWait() async throws {
+        let store = ContainerExitCodeStore()
+        await store.set(id: "old", code: 5)
+        let wait = Task { await store.waitForCode(id: "new") }
+        #expect(try await pollUntil(timeoutSeconds: 10) { await store.isAwaited(id: "new") })
+        await store.move(from: "old", to: "new")
+        #expect(await wait.value == 5)
+    }
+
+    @Test("a wait for an exit code by the old name ends under the new one")
+    func exitCodeWaitAfterRename() async {
+        let old = Self.unique("wait")
+        let hexId = "\(old)-hex"
+        await NativeIdStores.rename(from: old, to: "\(old)-2", hexId: hexId, running: true)
+        let wait = Task { await ContainerExitCodeStore.shared.waitForCode(id: old, hexId: hexId) }
+        await ContainerExitCodeStore.shared.set(id: "\(old)-2", code: 7)
+        #expect(await wait.value == 7)
+    }
+
+    @Test("an adopted container's wait is retried after an API server crash, under the name it has now; other errors aren't")
+    func adoptedWaitRetries() async throws {
+        let old = Self.unique("adopted")
+        let hexId = "\(old)-hex"
+        let ids = CallCounter()
+        let code = try await ContainerRestartRecovery.exitCode(nativeId: old, hexId: hexId, retryDelay: .milliseconds(1)) { id in
+            await ids.increment()
+            if await ids.value == 1 {
+                await NativeIdStores.rename(from: old, to: "\(old)-2", hexId: hexId, running: true)
+                throw ContainerizationError(.interrupted, message: "crash")
+            }
+            return id == "\(old)-2" ? 3 : -1
+        }
+        #expect(code == 3)
+        await #expect(throws: ContainerizationError.self) {
+            try await ContainerRestartRecovery.exitCode(nativeId: old, hexId: hexId, retryDelay: .milliseconds(1)) { _ in
+                await ids.increment()
+                throw ContainerizationError(.notFound, message: "gone")
+            }
+        }
+        #expect(await ids.value == 3)
+    }
+
+    @Test("a container being started, or with an attach parked for its start, can't be renamed")
     func renameDuringStart() async throws {
         let id = Self.unique("starting")
         let stopped = Self.container(id, status: .stopped)
         let hexId = DockerContainerID.hexId(for: stopped)
         @Sendable func rename() async throws {
             try await ClientContainerService.admitRename(
-                id, to: "\(id)-2", lookup: { $0 == id ? stopped : nil }, admission: VMLifecycleAdmission(limit: 1), state: { _ in .handled }
+                id, to: "\(id)-2", lookup: { $0 == id ? stopped : nil }, admission: VMLifecycleAdmission(limit: 1), timeout: .milliseconds(100),
+                state: { _ in .handled }
             ) { $0.id == id }
         }
-        let refused: (any Error) -> Bool = { if case ClientContainerError.renameRequiresStopped = $0 { true } else { false } }
+        let refused: (any Error) -> Bool = { if case ClientContainerError.renameBusy = $0 { true } else { false } }
         // Two starts: until the last one is done.
         await RenameExclusion.shared.hold(hexId)
         await RenameExclusion.shared.hold(hexId)
@@ -296,7 +443,7 @@ struct NativeIdStoresTests {
         #expect(try await Self.start(client, id) == (fails ? .internalServerError : .noContent))
         #expect(await refused.value >= (fails ? 1 : 2))
         #expect(await RenameExclusion.shared.renaming(hexId) { true } == true, "released")
-        #expect(await ContainerRestartState.shared.exitHandling(id: id) == (fails ? .handled : .handling))
+        #expect(await ContainerRestartState.shared.exitHandling(id: id, hexId: hexId) == (fails ? .handled : .handling))
         await ContainerRestartState.shared.reset(id: id)
         await ContainerExitCodeStore.shared.set(id: id, code: ContainerExitCodeStore.waitFailureSentinel)
     }
@@ -321,8 +468,7 @@ struct NativeIdStoresTests {
         }
         #expect(try await #require(start).value == (removed ? .notFound : .noContent))
         if !removed {
-            #expect(await ContainerRestartState.shared.exitHandling(id: renamed.id) == .handling, "its observer")
-            #expect(await ContainerRestartState.shared.exitHandling(id: old) == .handled)
+            #expect(await ContainerRestartState.shared.exitHandling(id: renamed.id, hexId: DockerContainerID.hexId(for: renamed)) == .handling, "its observer")
         }
         await ContainerRestartState.shared.reset(id: renamed.id)
         await ContainerExitCodeStore.shared.set(id: renamed.id, code: ContainerExitCodeStore.waitFailureSentinel)
@@ -381,7 +527,7 @@ struct NativeIdStoresTests {
         let state = ContainerRestartState()
         await state.reset(id: "new")  // left by a container that had the name
         let seen = await state.currentGeneration(id: "old")
-        await state.renameNativeId(from: "old", to: "new")
+        await state.renameNativeId(from: "old", to: "new", running: false)
         #expect(await state.beginLaunch(id: "new", reason: .recovery(after: seen, attempts: 0)) != nil)
     }
 
@@ -457,7 +603,7 @@ struct NativeIdStoresTests {
         #expect(try await LookupClient([renamed], ambiguous: seed).getContainer(hexId: hexId, nativeId: seed)?.id == "\(seed)-2")
 
         // Renamed by socktainer: found by the new name at once.
-        await NativeIdStores.rename(from: seed, to: "\(seed)-2", hexId: hexId)
+        await NativeIdStores.rename(from: seed, to: "\(seed)-2", hexId: hexId, running: false)
         let followed = LookupClient([newcomer, renamed])
         #expect(try await followed.getContainer(hexId: hexId, nativeId: seed)?.id == "\(seed)-2")
         #expect(await followed.lookups == ["\(seed)-2"])
@@ -537,4 +683,12 @@ private actor LookupClient: ClientContainerProtocol {
     func delete(id: String) async throws {}
     func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait { RESTContainerWait(statusCode: 0) }
     func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64) { ([], 0) }
+}
+
+private struct IdleProcess: ClientProcess {
+    let id = "idle"
+    func start() async throws {}
+    func resize(_ size: ContainerizationOS.Terminal.Size) async throws {}
+    func kill(_ signal: Int32) async throws {}
+    func wait() async throws -> Int32 { 0 }
 }
