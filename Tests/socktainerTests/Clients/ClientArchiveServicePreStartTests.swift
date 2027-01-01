@@ -592,6 +592,21 @@ struct ClientArchiveServicePreStartPutTests {
         #expect(throws: ClientArchiveError.self) { try ArchiveUtility.extractedFile(path, in: directory) }
         #expect(try Data(contentsOf: ArchiveUtility.extractedFile("./plain/f", in: directory)) == Data("mine".utf8))
     }
+
+    @Test("a file its mode lets nobody read is staged with that mode", arguments: [0, 0o200])
+    func stagesUnreadableFile(mode: UInt16) async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+        let store = try await fixture.makeStore()
+        let container = try fixture.makeContainer(id: "web")
+
+        try await fixture.putFile(named: "k", contents: "key", mode: mode, into: container)
+
+        let file = try #require(try await store.pending(containerId: "web").first).hostPath
+        let staged = try FileManager.default.attributesOfItem(atPath: file)[.posixPermissions] as? NSNumber
+        #expect(staged?.uint16Value == mode)
+        #expect(try String(contentsOfFile: file, encoding: .utf8) == "key")
+    }
 }
 
 @Suite("ClientArchiveService.putArchive on stopped containers")
