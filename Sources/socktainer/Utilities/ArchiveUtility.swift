@@ -148,7 +148,8 @@ struct ArchiveUtility {
         return cleaned(destinationPath + "/" + names.joined(separator: "/"))
     }
 
-    /// The file `relativePath` was extracted to in `directory`. Refuses one that a symlink from
+    /// The file `relativePath` was extracted to in `directory`, made readable whatever its mode in
+    /// the archive, which the caller applies to the copy. Refuses one that a symlink from
     /// the same archive now leads out of it.
     static func extractedFile(_ relativePath: String, in directory: URL) throws -> URL {
         func resolved(_ url: URL) throws -> String {
@@ -161,6 +162,9 @@ struct ArchiveUtility {
         let file = try resolved(directory.appendingPathComponent(relativePath))
         guard file.utf8.starts(with: (try resolved(directory) + "/").utf8) else {
             throw ClientArchiveError.invalidArchive(reason: "\(relativePath) is replaced by a symlink")
+        }
+        guard chmod(file, 0o600) == 0 else {
+            throw ClientArchiveError.operationFailed(message: "can't read \(relativePath): \(String(cString: strerror(errno)))")
         }
         return URL(fileURLWithPath: file)
     }
