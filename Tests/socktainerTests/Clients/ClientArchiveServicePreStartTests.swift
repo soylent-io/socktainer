@@ -708,6 +708,36 @@ struct ClientArchiveServicePreStartPutTests {
 @Suite("ClientArchiveService.putArchive on stopped containers")
 struct ClientArchiveServiceStoppedPutTests {
 
+    @Test("named pipes, device files and a 1970 mtime survive a copy; sockets don't fit in a tar")
+    func specialFilesSurvive() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+        let (container, rootfs) = try fixture.makeStopped(journal: nil)
+        let formatter = try EXT4.Formatter(FilePath(rootfs.path), minDiskSize: 16 * 1024 * 1024)
+        let epoch = Date(timeIntervalSince1970: 0)
+        let old = FileTimestamps(access: epoch, modification: epoch, creation: epoch)
+        try formatter.create(path: "/etc", mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
+        try formatter.create(path: "/pipe", mode: EXT4.Inode.Mode(.S_IFIFO, 0o640), ts: old, uid: 7, gid: 8)
+        try formatter.create(path: "/null", mode: EXT4.Inode.Mode(.S_IFCHR, 0o666), ts: old, device: (1, 3))
+        try formatter.create(path: "/disk", mode: EXT4.Inode.Mode(.S_IFBLK, 0o600), ts: old, device: (254, 0x12345))
+        try formatter.create(path: "/socket", mode: EXT4.Inode.Mode(.S_IFSOCK, 0o755), ts: old)
+        try formatter.close()
+        let before = try EXT4.EXT4Reader(blockDevice: FilePath(rootfs.path))
+
+        try await fixture.putFile(named: "new", contents: "new\n", into: container)
+
+        let after = try EXT4.EXT4Reader(blockDevice: FilePath(rootfs.path))
+        #expect(after.exists("/etc/new"))
+        for path: FilePath in ["/pipe", "/null", "/disk"] {
+            let (was, now) = (try before.stat(path).inode, try after.stat(path).inode)
+            #expect(now.mode == was.mode && now.uid == was.uid && now.gid == was.gid, "\(path)")
+            #expect(now.mtime == 0, "\(path)")
+            // Holds the device number.
+            #expect(withUnsafeBytes(of: now.block) { Array($0) } == withUnsafeBytes(of: was.block) { Array($0) }, "\(path)")
+        }
+        #expect(!after.exists("/socket"))
+    }
+
     @Test("a rootfs with an unreplayed journal is refused and left as it is: its files may exist only there")
     func refusesRootfsWithUnreplayedJournal() async throws {
         let fixture = PreStartFixture()

@@ -230,9 +230,8 @@ enum VolumeCopyUp {
                     path: childTarget, mode: inode.mode, ts: timestamps(of: inode),
                     buf: contents, uid: inode.fullUid, gid: inode.fullGid, fileBuffer: fileBuffer)
             } else {
-                // Device nodes, FIFOs and sockets carry a device number the
-                // formatter has no way to set, so they are reported rather than
-                // written as something they are not.
+                // Unpacking an image leaves device files and FIFOs out on purpose:
+                // a device file would give access to the VM's disks.
                 logger.warning("[volume-copyup] unsupported file type not copied: \(child)")
                 continue
             }

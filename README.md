@@ -385,7 +385,7 @@ docker run postgres                      # 1 GiB VM (Apple Container default)
 > always pass an explicit `--memory` value.
 
 Memory a container frees goes back to the host: its VM reports it (`report`, on Intel Macs
-[set up for it](https://github.com/soylent-io/container/blob/1.8.0-multiarch.15/docs/resource-usage.md)),
+[set up for it](https://github.com/soylent-io/container/blob/1.8.0-multiarch.16/docs/resource-usage.md)),
 else Apple Container shrinks the VM while the container is idle (`balloon`). To choose `balloon` or
 `off`, set it in `~/.config/container/config.toml`, then restart the container services and
 socktainer; containers created afterwards use it:
