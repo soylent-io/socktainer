@@ -97,17 +97,7 @@ enum StagedCopyArchive {
                 entry.path = target
             }
             missingParents.remove(normalize(entry.path ?? rawPath))
-            let transaction = writer.makeTransactionWriter()
-            try transaction.writeHeader(entry: entry)
-            while true {
-                let read = buffer.withUnsafeMutableBufferPointer { entryReader.read($0.baseAddress!, maxLength: $0.count) }
-                guard read > 0 else {
-                    if read < 0 { throw ArchiveUtilityError.entryReadFailed(rawPath) }
-                    break
-                }
-                try buffer.withUnsafeBytes { try transaction.writeChunk(data: UnsafeRawBufferPointer(rebasing: $0.prefix(read))) }
-            }
-            try transaction.finish()
+            try ArchiveUtility.copy(entry, contents: entryReader, to: writer, buffer: &buffer)
         }
         try reader.throwIfStreamFailed()
 

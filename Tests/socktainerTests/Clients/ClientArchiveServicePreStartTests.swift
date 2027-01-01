@@ -647,6 +647,19 @@ struct ClientArchiveServiceStoppedPutTests {
         #expect(try reader.readFile(at: FilePath("/etc/passwd")) == Data("root:x:0:0:root\n".utf8))
         #expect(try reader.readFile(at: FilePath("/etc/new.txt")) == Data("new\n".utf8))
     }
+
+    @Test("a directory its mode closes is copied with its files", arguments: [0, 0o555] as [UInt16])
+    func copiesClosedDirectory(mode: UInt16) async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+        let (container, rootfs) = try fixture.makeStopped(journal: nil)
+
+        try await fixture.putFile(named: "d/f", contents: "new\n", directory: ("d", mode), into: container)
+
+        let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfs.path))
+        #expect(try reader.stat(FilePath("/etc/d")).inode.permissions == mode)
+        #expect(try reader.readFile(at: FilePath("/etc/d/f")) == Data("new\n".utf8))
+    }
 }
 
 // MARK: - Fixture
@@ -760,12 +773,20 @@ private struct PreStartFixture {
         return (try makeContainer(id: "web", startedDate: Date()), service.getRootfsPath(containerId: "web"))
     }
 
-    /// Upload one file, as `docker cp` does.
+    /// Upload one file, as `docker cp` does, after `directory` if given.
     func putFile(
-        named name: String, contents: String, mode: UInt16 = 0o644, into container: ContainerSnapshot, at path: String = "/etc"
+        named name: String, contents: String, mode: UInt16 = 0o644, directory: (name: String, mode: UInt16)? = nil,
+        into container: ContainerSnapshot, at path: String = "/etc"
     ) async throws {
         let tarPath = appSupport.appendingPathComponent("upload.tar")
         let writer = try ArchiveWriter(format: .paxRestricted, filter: .none, file: tarPath)
+        if let directory {
+            let entry = WriteEntry()
+            entry.path = directory.name
+            entry.fileType = .directory
+            entry.permissions = mode_t(directory.mode)
+            try writer.writeEntry(entry: entry, data: nil as UnsafeRawBufferPointer?)
+        }
         let entry = WriteEntry()
         entry.path = name
         entry.fileType = .regular

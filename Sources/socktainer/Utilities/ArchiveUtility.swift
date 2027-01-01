@@ -43,6 +43,60 @@ struct ArchiveUtility {
         }
     }
 
+    /// Whether a directory with `mode` keeps its owner from listing, filling or entering it.
+    static func isClosed(mode: UInt32) -> Bool {
+        mode & 0o700 != 0o700
+    }
+
+    /// `extract` for files that are only read back, not for their directories' modes: one that
+    /// would keep us from filling, reading or removing a directory is opened to us.
+    static func extractForReading(tarPath: URL, to destination: URL) throws {
+        func isClosedDirectory(_ entry: WriteEntry) -> Bool {
+            entry.fileType == .directory && isClosed(mode: UInt32(entry.permissions))
+        }
+        guard try ArchiveReader(file: tarPath).makeStreamingIterator().contains(where: { isClosedDirectory($0.0) }) else {
+            return try extract(tarPath: tarPath, to: destination)
+        }
+
+        // `extractContents` sets a directory's mode before it fills it: change the archive instead.
+        let opened = destination.appendingPathExtension("tar")
+        defer { try? FileManager.default.removeItem(at: opened) }
+        let writer = try ArchiveWriter(format: .paxRestricted, filter: .none, file: opened)
+        var buffer = [UInt8](repeating: 0, count: 1 << 20)
+        let reader = try ArchiveReader(file: tarPath)
+        for (entry, contents) in reader.makeStreamingIterator() {
+            // Only what `extractContents` reads: the writer refuses names that are not UTF-8,
+            // which `path` has repaired.
+            let header = WriteEntry()
+            header.path = entry.path
+            header.fileType = entry.fileType
+            header.permissions = isClosedDirectory(entry) ? entry.permissions | 0o700 : entry.permissions
+            header.size = entry.size
+            header.symlinkTarget = entry.symlinkTarget
+            try copy(header, contents: contents, to: writer, buffer: &buffer)
+        }
+        try reader.throwIfStreamFailed()
+        try writer.finishEncoding()
+        try extract(tarPath: opened, to: destination)
+    }
+
+    /// Writes `entry`, read from another archive, and its `contents` to `writer`.
+    static func copy(
+        _ entry: WriteEntry, contents: ArchiveEntryReader, to writer: ArchiveWriter, buffer: inout [UInt8]
+    ) throws {
+        let transaction = writer.makeTransactionWriter()
+        try transaction.writeHeader(entry: entry)
+        while true {
+            let read = buffer.withUnsafeMutableBufferPointer { contents.read($0.baseAddress!, maxLength: $0.count) }
+            guard read > 0 else {
+                if read < 0 { throw ArchiveUtilityError.entryReadFailed(entry.path ?? "") }
+                break
+            }
+            try buffer.withUnsafeBytes { try transaction.writeChunk(data: UnsafeRawBufferPointer(rebasing: $0.prefix(read))) }
+        }
+        try transaction.finish()
+    }
+
     /// The compression wrapped around an uploaded archive, read from its magic
     /// bytes.
     ///

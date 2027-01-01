@@ -743,6 +743,13 @@ struct ClientArchiveService: ClientArchiveProtocol {
         var uid: UInt32? = nil
         var gid: UInt32? = nil
         var mtime: Int64? = nil
+
+        /// A directory whose mode can keep even root from adding to it: on a bind mount, where
+        /// the host checks it, or without `CAP_DAC_OVERRIDE`.
+        var isClosedDirectory: Bool {
+            guard case .directory = kind else { return false }
+            return ArchiveUtility.isClosed(mode: mode)
+        }
     }
 
     /// Inject the archive into a RUNNING container.
@@ -756,7 +763,9 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ///     (404/400/conflict semantics that copyIn cannot express) and creates
     ///     missing directories and symlinks (`mkdir` skips existing dirs), then
     ///  2. writes each regular file through its own exec (`fileWriteCommand`)
-    ///     with the owner, mode and mtime recorded in the tar.
+    ///     with the owner, mode and mtime recorded in the tar, then
+    ///  3. gives the directories it created open their own mode
+    ///     (`buildDirectoryModeScript`), if there are any.
     private func putArchiveViaCopyIn(
         container: ContainerSnapshot,
         destinationPath: String,
@@ -765,13 +774,38 @@ struct ClientArchiveService: ClientArchiveProtocol {
     ) async throws {
         let plan = try parseArchiveEntries(tarPath: tarPath, destinationPath: destinationPath)
 
-        try await prepareGuestForCopy(
+        let prepared = try await runGuestScript(
             container: container,
-            destinationPath: destinationPath,
-            entries: plan,
-            noOverwriteDirNonDir: noOverwriteDirNonDir
+            launch: makeGuestPreparationLaunch(
+                container: container,
+                destinationPath: destinationPath,
+                entries: plan,
+                noOverwriteDirNonDir: noOverwriteDirNonDir
+            ),
+            // An index and a newline for each directory.
+            stdoutLimit: plan.count * 20
         )
+        let modes = buildDirectoryModeScript(entries: plan, created: prepared.stdout).map {
+            makeGuestScriptLaunch(container: container, script: $0)
+        }
+        do {
+            try checkPreparation(prepared, destinationPath: destinationPath)
+            try await writeFiles(of: plan, from: tarPath, into: container)
+        } catch {
+            // Another try would leave the directories as they are now.
+            if let modes { _ = try? await runGuestScript(container: container, launch: modes) }
+            throw error
+        }
+        guard let modes else { return }
+        let (exitCode, _, stderr) = try await runGuestScript(container: container, launch: modes)
+        guard exitCode == 0 else {
+            throw ClientArchiveError.operationFailed(
+                message: "Failed to set directory modes in running container (exit \(exitCode)): \(stderr)")
+        }
+    }
 
+    /// Write the archive's regular files into the running container.
+    private func writeFiles(of plan: [ArchiveEntryPlan], from tarPath: URL, into container: ContainerSnapshot) async throws {
         let files = plan.filter {
             if case .file = $0.kind { return true }
             return false
@@ -782,7 +816,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         // (modes are taken from the tar entries, not the staged files).
         let stagingDir = FileManager.default.temporaryDirectory.appendingPathComponent("put-archive-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: stagingDir) }
-        try ArchiveUtility.extract(tarPath: tarPath, to: stagingDir)
+        try ArchiveUtility.extractForReading(tarPath: tarPath, to: stagingDir)
 
         // Write file contents through an exec in the container instead of the
         // daemon's copyIn API. copyIn runs in the VM's init mount namespace,
@@ -988,7 +1022,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
     }
 
     /// Build the exact process configuration and stdin payload that
-    /// `prepareGuestForCopy` launches in the guest.
+    /// `putArchiveViaCopyIn` launches in the guest.
     func makeGuestPreparationLaunch(
         container: ContainerSnapshot,
         destinationPath: String,
@@ -999,10 +1033,15 @@ struct ClientArchiveService: ClientArchiveProtocol {
             entries: entries,
             noOverwriteDirNonDir: noOverwriteDirNonDir
         )
+        return makeGuestScriptLaunch(container: container, script: script, arguments: [destinationPath])
+    }
 
+    private func makeGuestScriptLaunch(
+        container: ContainerSnapshot, script: String, arguments: [String] = []
+    ) -> GuestPreparationLaunch {
         var processConfig = Self.helperProcessConfiguration(from: container)
         processConfig.executable = "/bin/sh"
-        processConfig.arguments = ["-s", destinationPath]
+        processConfig.arguments = ["-s"] + arguments
         processConfig.terminal = false
         // Validate as root so restrictive permissions on parent directories
         // cannot mask the existence checks.
@@ -1064,25 +1103,28 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
     }
 
-    /// Run Docker's PUT-archive validation inside the running guest and create
-    /// the directory/symlink structure for the incoming archive: destination
-    /// must exist (404) and be a directory (400), optional per-entry
-    /// noOverwriteDirNonDir conflict checks, `mkdir` for missing directories
-    /// (existing ones are left untouched), and `ln -sfn` for symlinks.
-    private func prepareGuestForCopy(
-        container: ContainerSnapshot,
-        destinationPath: String,
-        entries: [ArchiveEntryPlan],
-        noOverwriteDirNonDir: Bool
-    ) async throws {
-        let launch = makeGuestPreparationLaunch(
-            container: container,
-            destinationPath: destinationPath,
-            entries: entries,
-            noOverwriteDirNonDir: noOverwriteDirNonDir
-        )
+    /// Throw unless the preparation script succeeded: the destination must
+    /// exist (404) and be a directory (400).
+    private func checkPreparation(_ output: GuestCommand.Output, destinationPath: String) throws {
+        let (exitCode, _, stderrText) = output
+        switch exitCode {
+        case 0:
+            return
+        case 40:
+            throw ClientArchiveError.pathNotFound(path: destinationPath)
+        case 41:
+            throw ClientArchiveError.notADirectory(path: destinationPath)
+        default:
+            let detail = stderrText.isEmpty ? "" : ": \(stderrText)"
+            throw ClientArchiveError.operationFailed(message: "Validation in running container failed (exit \(exitCode))\(detail)")
+        }
+    }
 
-        guard let pipes = StdioPipes.make([.stdin, .stderr]) else {
+    /// Run a script fed over stdin in the guest to its end, keeping about `stdoutLimit` bytes of its output.
+    private func runGuestScript(
+        container: ContainerSnapshot, launch: GuestPreparationLaunch, stdoutLimit: Int = 0
+    ) async throws -> GuestCommand.Output {
+        guard let pipes = StdioPipes.make(.all) else {
             throw ClientArchiveError.operationFailed(message: "Failed to create stdio pipes")
         }
 
@@ -1108,6 +1150,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         // collectOutput() is not used here because it reads unboundedly via
         // readDataToEndOfFile(); this capped reader prevents runaway memory growth.
         let stderrTask = GuestCommand.drainCapped(pipes.stderr!.read)
+        let stdoutTask = GuestCommand.drainCapped(pipes.stdout!.read, limit: stdoutLimit)
 
         let exitCode: Int32
         do {
@@ -1119,21 +1162,21 @@ struct ClientArchiveService: ClientArchiveProtocol {
             throw ClientArchiveError.operationFailed(message: "Failed waiting for validation in running container: \(error.localizedDescription)")
         }
 
-        let stderrText =
-            String(data: await stderrTask.value, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (exitCode, await stdoutTask.value, GuestCommand.decodeStderr(await stderrTask.value))
+    }
 
-        switch exitCode {
-        case 0:
-            return
-        case 40:
-            throw ClientArchiveError.pathNotFound(path: destinationPath)
-        case 41:
-            throw ClientArchiveError.notADirectory(path: destinationPath)
-        default:
-            let detail = stderrText.isEmpty ? "" : ": \(stderrText)"
-            throw ClientArchiveError.operationFailed(message: "Validation in running container failed (exit \(exitCode))\(detail)")
+    /// The script that gives the directories the preparation script created open their own mode,
+    /// children first, or nil without any. `created` is what that script printed: the indices of
+    /// these in `entries`, parents first.
+    func buildDirectoryModeScript(entries: [ArchiveEntryPlan], created: Data) -> String? {
+        let indices = String(decoding: created, as: UTF8.self).split(separator: "\n").compactMap { Int($0) }
+        guard !indices.isEmpty else { return nil }
+        let steps = indices.reversed().filter(entries.indices.contains).map { index in
+            let quoted = shellSingleQuoted(entries[index].guestPath)
+            // Not where a symlink put there meanwhile leads.
+            return "[ -L \(quoted) ] || chmod \(String(entries[index].mode, radix: 8)) \(quoted) || status=1"
         }
+        return (["status=0"] + steps + ["exit $status"]).joined(separator: "\n")
     }
 
     /// Build the validation/preparation shell script run inside the guest.
@@ -1163,18 +1206,20 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
         // Explicit directory entries: create missing ones with the archived
         // mode and owner (parents first); never touch directories that already exist.
+        // A closed one is created open, and its index printed, until it is filled.
         let directories =
-            entries
+            entries.enumerated()
             .filter {
-                guard case .directory = $0.kind else { return false }
+                guard case .directory = $0.element.kind else { return false }
                 return true
             }
-            .sorted { $0.guestPath.count < $1.guestPath.count }
-        for directory in directories {
+            .sorted { $0.element.guestPath.count < $1.element.guestPath.count }
+        for (index, directory) in directories {
             let quoted = shellSingleQuoted(directory.guestPath)
             let parent = shellSingleQuoted((directory.guestPath as NSString).deletingLastPathComponent)
-            let octal = String(directory.mode, radix: 8)
+            let octal = String(directory.mode | 0o700, radix: 8)
             var create = "mkdir -p \(parent) && mkdir -m \(octal) \(quoted)"
+            if directory.isClosedDirectory { create += " && echo \(index)" }
             if let uid = directory.uid, let gid = directory.gid {
                 create += " && chown \(uid):\(gid) \(quoted)"
             }
