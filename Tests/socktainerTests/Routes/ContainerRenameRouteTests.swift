@@ -12,10 +12,15 @@ private actor RenameMock: ClientContainerProtocol {
     let failure: ClientContainerError?
     private(set) var calls: [(id: String, newName: String)] = []
 
-    init(failure: ClientContainerError? = nil) { self.failure = failure }
+    let container: ContainerSnapshot?
+
+    init(failure: ClientContainerError? = nil, container: ContainerSnapshot? = nil) {
+        self.failure = failure
+        self.container = container
+    }
 
     func list(showAll: Bool, filters: [String: [String]]) async throws -> [ContainerSnapshot] { [] }
-    func getContainer(id: String) async throws -> ContainerSnapshot? { nil }
+    func getContainer(id: String) async throws -> ContainerSnapshot? { container }
     nonisolated func enforceContainerRunning(container: ContainerSnapshot) throws {}
     func start(id: String, detachKeys: String?) async throws {}
     func stop(id: String, signal: String?, timeout: Int?) async throws {}
@@ -59,6 +64,32 @@ struct ContainerRenameRouteTests {
         #expect(calls.count == 1)
         #expect(calls.first?.id == "abc_web-1")
         #expect(calls.first?.newName == "web-1")
+    }
+
+    @Test(
+        "A rename emits Docker's rename event; one to the same name or that fails emits nothing",
+        arguments: [("new", nil, 1), ("old", nil, 0), ("new", .nameConflict("new"), 0)] as [(String, ClientContainerError?, Int)])
+    func renameEvent(newName: String, failure: ClientContainerError?, events: Int) async throws {
+        let container = makeProcessSnapshot(nativeId: "old", executable: "/bin/sh", arguments: [], status: .stopped)
+        let broadcaster = EventBroadcaster()
+        let stream = await broadcaster.stream()
+        try await withRenameApp(RenameMock(failure: failure, container: container)) { app in
+            app.storage[EventBroadcasterKey.self] = broadcaster
+            try await app.testing().test(.POST, "/v1.51/containers/old/rename?name=\(newName)") { _ async in }
+        }
+        await broadcaster.broadcast(.make(type: "test", action: "end", actorID: "", attributes: [:]))
+        var renames: [DockerEvent] = []
+        for await event in stream {
+            if event.Action == "end" { break }
+            renames.append(event)
+        }
+        #expect(renames.count == events)
+        for event in renames {
+            #expect(event.Action == "rename")
+            #expect(event.Actor.ID == DockerContainerID.hexId(for: container))
+            #expect(event.Actor.Attributes["name"] == "new")
+            #expect(event.Actor.Attributes["oldName"] == "/old")
+        }
     }
 
     @Test("A missing name is a bad request")

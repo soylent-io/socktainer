@@ -25,7 +25,15 @@ extension ContainerRenameRoute {
             }
 
             do {
+                let container = try await client.getContainer(id: id)
+                let hexId = container.map { DockerContainerID.hexId(for: $0) }
                 try await client.rename(id: id, newName: name)
+                let newId = ContainerNameUtility.sanitize(name)
+                // moby's `oldName` has the leading slash.
+                if let container, container.id != newId, let broadcaster = req.application.storage[EventBroadcasterKey.self] {
+                    await broadcaster.broadcast(
+                        .containerEvent("rename", container: container, id: hexId, extraAttributes: ["name": newId, "oldName": "/\(container.id)"]))
+                }
             } catch ClientContainerError.notFound {
                 throw Abort(.notFound, reason: "No such container: \(id)")
             } catch ClientContainerError.ambiguousId(let reference, let matches) {

@@ -1786,7 +1786,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 // included.
                 try await PreStartInjectionStore.shared.clear(containerId: container.id, hexId: hexId)
                 await removeExtraHosts(of: container)
-                deletedIds.append(container.id)
+                deletedIds.append(hexId)
             } catch {
                 continue
             }
