@@ -86,6 +86,8 @@ struct ContainerArchiveRoute: RouteCollection {
                     throw Abort(.notFound, reason: error.localizedDescription)
                 case .rootfsNotFound:
                     throw Abort(.notFound, reason: error.localizedDescription)
+                case .invalidPath:
+                    throw Abort(.badRequest, reason: error.localizedDescription)
                 case .containerPaused:
                     throw Abort(.conflict, reason: error.localizedDescription)
                 default:
@@ -228,6 +230,8 @@ struct ContainerArchiveRoute: RouteCollection {
                     throw Abort(.notFound, reason: error.localizedDescription)
                 case .rootfsNotFound:
                     throw Abort(.notFound, reason: error.localizedDescription)
+                case .invalidPath:
+                    throw Abort(.badRequest, reason: error.localizedDescription)
                 case .containerPaused:
                     throw Abort(.conflict, reason: error.localizedDescription)
                 default:
