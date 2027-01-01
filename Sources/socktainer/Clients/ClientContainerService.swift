@@ -623,6 +623,11 @@ struct ClientContainerService: ClientContainerProtocol {
                     guard let container = try? await self.getContainer(id: id) else { throw error }
                     throw await Self.bootstrapFailure(of: container, error: error, lookup: { try await self.joinedContainer($0, of: container) }) ?? error
                 }
+            },
+            stopBooted: {
+                // Not `withClient`, whose retry could stop a later run. SIGKILL: nothing runs yet,
+                // and the runtime refuses a stop signal it does not know.
+                try await ContainerClient().stop(id: id, opts: ContainerStopOptions(timeoutInSeconds: 0, signal: "SIGKILL"))
             })
     }
 
@@ -956,6 +961,7 @@ struct ClientContainerService: ClientContainerProtocol {
         let attached = await PendingAttachStart.shared.claim(containerId: containerId)
 
         var booted: (any ClientProcess)?
+        var bootedWithoutProcess = false
         do {
             let container = looksUpAgain ? try await steps.lookupForStart(id: containerId) : container
             try await steps.prepare(container)
@@ -964,9 +970,11 @@ struct ClientContainerService: ClientContainerProtocol {
                 try await steps.bootstrap(stdio)
             }
             booted = process
+            bootedWithoutProcess = true
             await VolumeImageGate.shared.bootedWithoutProcess(hexId: hexId)
             try await steps.beforeStart(containerId)
-            await VolumeImageGate.shared.launching(hexId: hexId)
+            await VolumeImageGate.shared.clearBooted(hexId: hexId)
+            bootedWithoutProcess = false
             try await process.start()
         } catch {
             // Only what runs now counts, e.g. when Apple's reply was lost, or `container start` won.
@@ -978,6 +986,11 @@ struct ClientContainerService: ClientContainerProtocol {
                 await PendingAttachStart.shared.finish(containerId: containerId, result: .failure(error))
             }
             guard runs else {
+                var error = error
+                // container stops the VM itself when the process fails to start.
+                if bootedWithoutProcess, await steps.cleanUpBooted(id: containerId, hexId: hexId), ContainerStartRoute.isNotFound(error) {
+                    error = BootedStartError(underlying: error)
+                }
                 await recordFailedLaunch(id: containerId, hexId: hexId, error: error, codeGeneration: codeGeneration)
                 throw ClientContainerError.startFailed(underlying: error, stopped: stoppedRun, codeGeneration: codeGeneration)
             }

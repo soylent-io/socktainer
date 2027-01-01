@@ -215,7 +215,7 @@ struct VolumeImageGateTests {
             try await gate.whileStarting(user) { throw CancellationError() }
         }
         await gate.rebuild(image, logger: logger, listContainers: { [user] }) { await log.add("too early") }
-        await gate.whileStarting(user) { await gate.launching(hexId: DockerContainerID.hexId(for: user)) }
+        await gate.whileStarting(user) { await gate.clearBooted(hexId: DockerContainerID.hexId(for: user)) }
         await gate.rebuild(image, logger: logger, listContainers: { [user] }) { await log.add("rebuilt") }
         #expect(await log.events == ["recreated", "rebuilt"])
     }

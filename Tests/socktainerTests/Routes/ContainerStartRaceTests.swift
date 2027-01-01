@@ -213,6 +213,7 @@ private actor FakeAppleContainer {
                 let run = await self.bootstrap()
                 return FakeInitProcess(container: self, run: run, code: code, startError: startError, onStart: onStart, onExit: onExit)
             },
+            stopBooted: { await self.stop() },
             beforeStart: { _ in },
             waitForExit: { _ in
                 await self.waitForExit()
@@ -256,6 +257,7 @@ private final class Latch: Sendable {
     private let state = Mutex<(opened: Bool, reached: Bool, waiters: [CheckedContinuation<Void, Never>])>((false, false, []))
 
     var reached: Bool { state.withLock { $0.reached } }
+    var isOpen: Bool { state.withLock { $0.opened } }
 
     func wait() async {
         await withCheckedContinuation { continuation in
@@ -843,6 +845,136 @@ struct ContainerLifecycleTests {
         #expect(try await boundedValue(waiter) == 127)
         _ = try generation(try await next.value)
         #expect(await container.launches == 1, "it launched a run, rather than adopting the dying boot")
+        await container.stop()
+    }
+
+    @Test("a start that fails between boot and launch stops the VM and keeps its error, also when cancelled", arguments: [false, true])
+    func failedAfterBootStopsVM(cancelled: Bool) async throws {
+        let id = "gate-failed-after-boot-\(cancelled)"
+        let container = try FakeAppleContainer(id)
+        let stops = Recorded<String>()
+        let hang = Latch()
+        defer { hang.open() }
+        var steps = container.steps()
+        steps.beforeStart = { _ in
+            await hang.wait()
+            throw Refused()
+        }
+        steps.stopBooted = {
+            try Task.checkCancellation()
+            await stops.add(id)
+        }
+        let failed = Task { [steps] in try await start(id, steps) }
+        try await reachable(hang)
+        if cancelled { failed.cancel() }
+        hang.open()
+        let error = await #expect(throws: ClientContainerError.self) { try await failed.value }
+        #expect(ClientContainerError.unwrappingFailedStart(try #require(error)).0 is Refused)
+        #expect(await stops.values == [id])
+    }
+
+    @Test("a stop of the booted VM that fails or hangs does not hide the start's error or block the next start", arguments: [true, false])
+    func failedCleanUp(hangs: Bool) async throws {
+        let id = "gate-failed-cleanup-\(hangs)"
+        let container = try FakeAppleContainer(id)
+        let stop = Latch()
+        defer { stop.open() }
+        var steps = container.steps()
+        steps.beforeStart = { _ in throw Refused() }
+        steps.stopTimeout = .milliseconds(50)
+        steps.stopBooted = {
+            if hangs { await stop.wait() }
+            throw CancellationError()
+        }
+        let error = await #expect(throws: ClientContainerError.self) { try await start(id, steps) }
+        #expect(ClientContainerError.unwrappingFailedStart(try #require(error)).0 is Refused)
+        _ = try generation(try await start(id, container.steps()))
+        await container.stop()
+    }
+
+    @Test("a start that fails after boot stops nothing when the container is gone, replaced or its state unknown", arguments: [true, false])
+    func unknownStateStopsNothing(gone: Bool) async throws {
+        let id = "gate-unknown-state-\(gone)"
+        let container = try FakeAppleContainer(id)
+        let stops = Recorded<String>()
+        let failed = Latch()
+        var steps = container.steps()
+        steps.lookup = {
+            guard failed.isOpen else { return await container.get() }
+            if gone { return nil }
+            throw Refused()
+        }
+        steps.beforeStart = { _ in
+            failed.open()
+            throw Refused()
+        }
+        steps.stopBooted = { await stops.add(id) }
+        await #expect(throws: ClientContainerError.self) { try await start(id, steps) }
+        #expect(await stops.values.isEmpty)
+    }
+
+    @Test("a clean-up that timed out looking the container up stops nothing later")
+    func lateLookupStopsNothing() async throws {
+        let id = "gate-late-lookup"
+        let container = try FakeAppleContainer(id)
+        let stops = Recorded<String>()
+        let answered = Recorded<String>()
+        let hang = Latch()
+        defer { hang.open() }
+        var steps = container.steps()
+        steps.stopTimeout = .milliseconds(50)
+        steps.lookup = {
+            await hang.wait()
+            await answered.add(id)
+            return await container.get()
+        }
+        steps.stopBooted = { await stops.add(id) }
+        #expect(await !steps.cleanUpBooted(id: id, hexId: "\(id)-hex"))
+        hang.open()
+        try #require(try await pollUntil(timeoutSeconds: 30) { await answered.values == [id] })
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(await stops.values.isEmpty)
+    }
+
+    @Test("something else not found after boot is not a missing container, which an --rm one is once its VM stopped", arguments: [true, false])
+    func notFoundAfterBoot(stopFails: Bool) async throws {
+        let id = "gate-not-found-after-boot-\(stopFails)"
+        let container = try FakeAppleContainer(id)
+        var steps = container.steps()
+        steps.beforeStart = { _ in throw ContainerizationError(.notFound, message: "network web not found") }
+        if stopFails { steps.stopBooted = { throw Refused() } }
+        let error = try await #require(throws: ClientContainerError.self) { try await start(id, steps) }
+        let cause = ClientContainerError.unwrappingFailedStart(error).error
+        #expect(!ContainerStartRoute.isNotFound(cause))
+        #expect("\(cause)".contains("network web not found"))
+    }
+
+    @Test("a failed start stops no VM it did not boot, or whose process failed to start", arguments: [true, false])
+    func failedStartStopsNothing(booted: Bool) async throws {
+        let id = "gate-stops-nothing-\(booted)"
+        let container = try FakeAppleContainer(id)
+        let stops = Recorded<String>()
+        var steps = container.steps(startError: Refused())
+        steps.stopBooted = { await stops.add(id) }
+        if !booted { steps.bootstrap = { _ in throw Refused() } }
+        await #expect(throws: ClientContainerError.self) { try await start(id, steps) }
+        #expect(await stops.values.isEmpty)
+    }
+
+    @Test("a failed start whose VM another start launched does not stop it, nor does a start of the running container")
+    func keepsOutsideLaunch() async throws {
+        let id = "gate-keeps-outside-launch"
+        let container = try FakeAppleContainer(id)
+        let stops = Recorded<String>()
+        var steps = container.steps()
+        steps.stopBooted = { await stops.add(id) }
+        steps.beforeStart = { _ in
+            await container.start()
+            throw Refused()
+        }
+        _ = try generation(try await start(id, steps))
+        #expect(try await start(id, steps) == .alreadyRunning)
+        #expect(await stops.values.isEmpty)
         await container.stop()
     }
 

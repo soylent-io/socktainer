@@ -42,13 +42,14 @@ actor VolumeImageGate {
         return try await body()
     }
 
-    /// Keeps the volumes of the container created as `hexId` from being rebuilt, even after its start failed, until `launching`.
+    /// Keeps the volumes of the container created as `hexId` from being rebuilt, even after its start failed, until `clearBooted`.
     func bootedWithoutProcess(hexId: String) {
         booted.insert(hexId)
     }
 
-    /// The process of the container created as `hexId` is about to start, which takes the VM down if it fails.
-    func launching(hexId: String) {
+    /// The process of the container created as `hexId` is about to start, which takes the VM down if it fails,
+    /// or the VM was stopped.
+    func clearBooted(hexId: String) {
         booted.remove(hexId)
     }
 

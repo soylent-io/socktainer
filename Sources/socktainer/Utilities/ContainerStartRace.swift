@@ -1,6 +1,8 @@
 import ContainerAPIClient
 import ContainerResource
 import Foundation
+import Logging
+import Synchronization
 
 extension RuntimeStatus {
     /// Running or paused (`isActive`), or still stopping: moby's container is running until its process
@@ -31,6 +33,13 @@ struct StartRaceLostError: Error, CustomStringConvertible {
 struct StartStateUnknownError: Error, CustomStringConvertible {
     let underlying: any Error
     var description: String { "could not tell whether the container is running: \(underlying)" }
+}
+
+/// What a start failed with after the container was booted, when that is a not-found of something else:
+/// not taken for a missing container, which an `--rm` one is once its VM stopped.
+struct BootedStartError: Error, CustomStringConvertible {
+    let underlying: any Error
+    var description: String { "\(underlying)" }
 }
 
 /// Who asked for a start.
@@ -70,9 +79,12 @@ struct ContainerStartSteps: Sendable {
     var checkNetworkContainer: @Sendable (ContainerSnapshot) async throws -> Void = { _ in }
     var prepare: @Sendable (ContainerSnapshot) async throws -> Void
     var bootstrap: @Sendable ([FileHandle?]) async throws -> any ClientProcess
+    /// Stops the VM `bootstrap` booted, before its process was started.
+    var stopBooted: @Sendable () async throws -> Void
     var beforeStart: @Sendable (String) async throws -> Void = { try await ExtraHostsFile.refresh(containerId: $0) }
     var waitForExit: ContainerRestartRecovery.ExitWaiter = { try await ContainerInitExitWaiter.wait(nativeId: $0) }
     var retryDelayNs: UInt64 = 100_000_000
+    var stopTimeout: Duration = .seconds(15)
     var admission = VMLifecycleAdmission.shared
 
     func lookupForStart(id: String) async throws -> ContainerSnapshot {
@@ -98,6 +110,38 @@ struct ContainerStartSteps: Sendable {
                 if delayNs > 0 { try? await Task.sleep(nanoseconds: delayNs) }
             }
         }
+    }
+
+    /// Stops the VM of a container whose start failed before its process was started, if the container
+    /// is still there and known to be stopped. Returns whether it tried; a failure is only logged.
+    /// Waits `stopTimeout` at most, and also works when the caller is cancelled.
+    func cleanUpBooted(id: String, hexId: String) async -> Bool {
+        enum Progress { case lookingUp, abandoned, stopping, stopped }
+        let logger = Logger(label: "socktainer.containers")
+        let progress = Mutex(Progress.lookingUp)
+        let finished = await StartupHousekeeping.runBounded(timeout: stopTimeout) {
+            do {
+                guard let container = try await Self.retrying(delayNs: retryDelayNs, lookup), container.status == .stopped else { return }
+                // Once the caller has given up, the VM may be a later start's.
+                let wanted = progress.withLock {
+                    guard $0 == .lookingUp else { return false }
+                    $0 = .stopping
+                    return true
+                }
+                guard wanted else { return }
+                try await stopBooted()
+                progress.withLock { $0 = .stopped }
+            } catch {
+                logger.error("could not stop the VM of \(id) after its start failed: \(error)")
+            }
+        }
+        if !finished { logger.error("the VM of \(id) did not stop within \(stopTimeout) after its start failed") }
+        let reached = progress.withLock { progress in
+            defer { if progress == .lookingUp { progress = .abandoned } }
+            return progress
+        }
+        if reached == .stopped { await VolumeImageGate.shared.clearBooted(hexId: hexId) }
+        return reached != .lookingUp
     }
 
     /// Whether the container is known to run after an error; one that is stopping is given 2s to
