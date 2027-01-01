@@ -107,7 +107,7 @@ development Mac. Marks as in `README.md`.
   `docker run --rm alpine true` 2.3–3.0 s; `docker run -d` 1.9–2.4 s for the first 10, 2.3–3.5 s
   for 11–20, no slowdown past 16 VMs; 227 MB host `footprint` per idle container (4.5 GB for 20,
   ~50 MB used in the guest); web-db `up --wait` 10.0 s and 13.7 s, 0.9 GB. Against the budgets:
-  start times met but for one of 20 (3.5 s), memory missed by 27 MB per container, Compose met
+  start times met but for one of 20 (3.5 s), memory 27 MB per container over the 200 MB budget (since raised to 250 MB), Compose met
   in one of two runs [v: density.sh -n 5 and -n 20, 2027-01-01].
 - **F-builder-amd64** — The fork's builder image `ghcr.io/soylent-io/container-builder-shim/builder:0.13.3-multiarch.1`
   runs as `linux/amd64` on the Intel Mac and `container build` works [v: `container list`,
