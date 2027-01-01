@@ -1,4 +1,5 @@
 import ContainerAPIClient
+import ContainerResource
 import Foundation
 import Vapor
 
@@ -162,12 +163,14 @@ struct ContainerArchiveRoute: RouteCollection {
             defer { RenameExclusion.shared.release(heldKey) }
 
             do {
-                try await archiveClient.putArchive(
-                    container: container,
-                    path: query.path,
-                    tarPath: tarPath,
-                    noOverwriteDirNonDir: query.noOverwriteDirNonDir ?? false
-                )
+                try await copyingIn(to: container, containerClient: containerClient) { container in
+                    try await archiveClient.putArchive(
+                        container: container,
+                        path: query.path,
+                        tarPath: tarPath,
+                        noOverwriteDirNonDir: query.noOverwriteDirNonDir ?? false
+                    )
+                }
 
                 // moby emits "extract-to-dir" after a successful extraction
                 // (daemon/archive_unix.go).
@@ -193,6 +196,37 @@ struct ContainerArchiveRoute: RouteCollection {
                 }
             }
         }
+    }
+
+    /// Runs `copy` with the container as it is now. A copy into a stopped one changes its files on
+    /// the host: a start under way would miss them, and another copy meanwhile would be lost.
+    private static func copyingIn(
+        to container: ContainerSnapshot, containerClient: ClientContainerProtocol,
+        _ copy: @escaping @Sendable (ContainerSnapshot) async throws -> Void
+    ) async throws {
+        let (id, hexId) = (container.id, DockerContainerID.hexId(for: container))
+        var container = container
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !container.status.isActive {
+            let changed: ContainerSnapshot? = try await ContainerLifecycleGate.shared.serialized(id: id) {
+                try await ContainerLifecycleGate.files.serialized(id: id) {
+                    guard let now = try await containerClient.getContainer(hexId: hexId, nativeId: id) else {
+                        throw Abort(.notFound, reason: "No such container: \(id)")
+                    }
+                    guard !now.status.isActiveOrStopping else { return now }
+                    try await copy(now)
+                    return nil
+                }
+            }
+            guard let changed else { return }
+            container = changed
+            guard container.status == .stopping else { continue }
+            guard ContinuousClock.now < deadline else {
+                throw Abort(.conflict, reason: "container \(id) is stopping, try again once it has stopped")
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try await copy(container)
     }
 
     /// HEAD /containers/{id}/archive - Get information about files in a container
