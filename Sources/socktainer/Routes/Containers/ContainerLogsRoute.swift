@@ -45,7 +45,9 @@ extension ContainerLogsRoute {
 
             // always use the container's log, not the boot of the container
             let boot = false
-            let fhs = try await ContainerClient().logs(id: container.id)
+            let fhs = try await client.holding(container) { nativeId in
+                try await ContainerClient().logs(id: nativeId)
+            }
             guard let fileHandle = ContainerLogsRoute.takeLogHandle(fhs, boot: boot) else {
                 throw Abort(.internalServerError, reason: "No log available for container \(id)")
             }
@@ -129,7 +131,7 @@ extension ContainerLogsRoute {
                     // client disconnect) and crash the whole process with a
                     // libdispatch trap. Polling is robust. Exit once the
                     // container is no longer running.
-                    let logFollowClient = ContainerClient()
+                    let logFollowClient = ReconnectingContainerClient()
                     follow: while true {
                         var gotData = false
                         var frames: [ByteBuffer] = []
@@ -155,8 +157,7 @@ extension ContainerLogsRoute {
                             }
                         }
                         if !gotData {
-                            let current = try? await logFollowClient.get(id: container.id)
-                            if current?.status.isActive != true { break }
+                            guard await logFollowClient.status(of: container)?.isActive == true else { break }
                             try? await Task.sleep(for: .milliseconds(150))
                         }
                     }

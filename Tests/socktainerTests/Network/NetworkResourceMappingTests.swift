@@ -60,6 +60,28 @@ private func makeNetworkResourceWithDate(
 @Suite("NetworkResource → RESTNetworkSummary mapping")
 struct NetworkResourceMappingTests {
 
+    @Test("a network that couldn't start shows its configured subnet only, not the placeholder status")
+    func failedNetwork() throws {
+        func failed(_ subnet: String?) throws -> NetworkResource {
+            NetworkResource(
+                configuration: try NetworkConfiguration(
+                    name: "down", mode: .nat, ipv4Subnet: subnet.map { try CIDRv4($0) }, plugin: "container-network-vmnet"),
+                startError: "vmnet is down")
+        }
+        let unknown = try failed(nil)
+        #expect(RESTNetworkSummary(networkResource: unknown).IPAM.Config.isEmpty)
+        #expect(unknown.knownGateway == nil && unknown.knownIPv4Subnet == nil)
+        var requested = RequestedAddresses()
+        requested.ipv4 = try IPv4Address("10.231.0.50")
+        try requested.validate(in: unknown)
+
+        let configured = try failed("10.1.0.0/24")
+        let config = try #require(RESTNetworkSummary(networkResource: configured).IPAM.Config.first)
+        #expect(config.Subnet == "10.1.0.0/24" && config.Gateway == "10.1.0.1")
+        #expect(throws: (any Error).self) { try requested.validate(in: configured) }
+        #expect(try makeNetworkResource().knownGateway?.description == "192.168.100.1")
+    }
+
     @Test("Internal reflects the backend mode", arguments: [(NetworkMode.nat, false), (NetworkMode.hostOnly, true)])
     func internalNetworkMode(mode: NetworkMode, expectedInternal: Bool) throws {
         let summary = RESTNetworkSummary(networkResource: try makeNetworkResource(mode: mode))

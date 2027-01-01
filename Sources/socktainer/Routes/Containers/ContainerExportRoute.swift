@@ -24,15 +24,16 @@ struct ContainerExportRoute: RouteCollection {
                 throw Abort(.badRequest, reason: "Missing container ID")
             }
 
-            let resolved: ContainerSnapshot?
+            let resolved: (container: ContainerSnapshot, key: String)?
             do {
-                resolved = try await containerClient.getContainer(id: reference)
+                resolved = try await containerClient.getContainerHeld(id: reference)
             } catch ClientContainerError.ambiguousId(let reference, let matches) {
                 throw Abort(.badRequest, reason: "ambiguous container reference \(reference): matches \(matches.joined(separator: ", "))")
             }
-            guard let container = resolved else {
+            guard let (container, heldKey) = resolved else {
                 throw Abort(.notFound, reason: "No such container: \(reference)")
             }
+            defer { RenameExclusion.shared.release(heldKey) }
 
             let tarPath: URL
             do {

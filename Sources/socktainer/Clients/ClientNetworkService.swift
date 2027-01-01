@@ -196,10 +196,8 @@ extension RESTNetworkSummary {
         let driver = "nat"
         let options: [String: String] = [:]  // Not provided by Apple container
         let labels = LabelNormalization.restore(networkResource.configuration.labels.dictionary, hidingCreateRecord: false)
-        let subnet =
-            networkResource.configuration.ipv4Subnet.map { String(describing: $0) }
-            ?? String(describing: networkResource.status.ipv4Subnet)
-        let gateway = String(describing: networkResource.status.ipv4Gateway)
+        let subnet = networkResource.knownIPv4Subnet.map { String(describing: $0) } ?? ""
+        let gateway = networkResource.knownGateway.map { String(describing: $0) }
         // Non-nil once the network plugin has assigned an IPv6 prefix (vmnet NAT66
         // auto-prefix, or an explicit one from `container network create --subnet-v6`).
         let hasIPv6Prefix = networkResource.status.ipv6Subnet != nil

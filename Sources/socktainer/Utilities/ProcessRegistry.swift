@@ -22,6 +22,9 @@ actor ProcessRegistry {
 }
 
 extension ProcessRegistry: NativeIdKeyed {
-    /// A renamed container is stopped: its process is gone.
-    func renameNativeId(from oldId: String, to newId: String) { remove(id: oldId) }
+    /// The process of a stopped container is gone; that of a running one goes along.
+    func renameNativeId(from oldId: String, to newId: String, running: Bool) {
+        let process = processes.removeValue(forKey: oldId)
+        if running, let process { processes[newId] = process }
+    }
 }

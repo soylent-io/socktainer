@@ -72,16 +72,17 @@ struct ContainerWaitRoute: RouteCollection {
                         var statusCode: Int64 = 0
                         if let manager = req.application.storage[HealthCheckManagerKey.self] {
                             while true {
-                                let health = await manager.currentHealth(for: containerId)
+                                let health = await RenameExclusion.shared.holding(hexId, nativeId: nativeId) { await manager.currentHealth(for: $0) }
                                 if health?.Status == "healthy" { break }
                                 if health == nil {
                                     statusCode = 1
                                     break
                                 }
-                                guard let container = try? await client.getContainer(id: containerId),
+                                guard let container = try? await client.getContainer(hexId: hexId, nativeId: nativeId),
                                     container.status.isActive
                                 else {
-                                    let code = await ContainerExitCodeStore.shared.get(id: containerId) ?? 1
+                                    let code =
+                                        await RenameExclusion.shared.holding(hexId, nativeId: nativeId) { await ContainerExitCodeStore.shared.get(id: $0) } ?? 1
                                     statusCode = Int64(code)
                                     break
                                 }
@@ -137,7 +138,7 @@ extension ContainerWaitRoute {
         do {
             return try await client.wait(id: hexId ?? containerId, condition: .removed)
         } catch ClientContainerError.notFound(let id) {
-            let nativeId = hexId.map { NativeIdStores.nativeId(nativeId, hexId: $0) } ?? nativeId
+            let nativeId = NativeIdStores.nativeId(nativeId, hexId: hexId)
             guard let code = await ContainerExitCodeStore.shared.get(id: nativeId) else {
                 throw ClientContainerError.notFound(id: id)
             }

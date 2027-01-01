@@ -246,7 +246,11 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil, dnsPortCLI: In
         func useGatewayUpstream() async {
             let gatewayLookupFinished = await StartupHousekeeping.runBounded(timeout: .seconds(5)) {
                 do {
-                    dnsServer.upstreamHost = try await NetworkClient().get(id: "default").status.ipv4Gateway.description
+                    guard let gateway = try await NetworkClient().get(id: "default").knownGateway else {
+                        logger.warning("The default network isn't running — DNS upstream falls back to \(dnsServer.upstreamHost)")
+                        return
+                    }
+                    dnsServer.upstreamHost = gateway.description
                     logger.notice("DNS upstream: \(dnsServer.upstreamHost)")
                 } catch {
                     logger.warning("Could not read default network gateway (\(error)) — DNS upstream falls back to \(dnsServer.upstreamHost)")
@@ -269,7 +273,7 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil, dnsPortCLI: In
             }
             let box = Box()
             _ = await StartupHousekeeping.runBounded(timeout: .seconds(5)) {
-                box.value = try? await NetworkClient().get(id: "default").status.ipv4Gateway.description
+                box.value = (try? await NetworkClient().get(id: "default"))?.knownGateway?.description
             }
             return box.value
         }
@@ -352,6 +356,12 @@ func configure(_ app: Application, dnsUpstreamCLI: String? = nil, dnsPortCLI: In
         let manager = NetworkDNSManager(appSupportURL: appleContainerAppSupportUrl, dnsPort: resolvedDNSPort, containerSystemConfig: systemConfig)
         app.storage[NetworkDNSManagerKey.self] = manager
         dnsManager = manager
+
+        let renamedDNS = RenamedContainerDNS(dnsServer: dnsServer, logger: app.logger) { id in
+            try await ContainerClient().get(id: id)
+        }
+        app.storage[RenamedContainerDNSKey.self] = renamedDNS
+        NativeIdStores.register(renamedDNS)
     } else {
         app.logger.notice("DNS server: not started (apple-dns mode — apple/container serves names)")
         dnsManager = nil

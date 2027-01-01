@@ -150,7 +150,9 @@ actor NetworkDNSManager {
 
         // Get the network's gateway IP — passed to the forwarder as DNS_UPSTREAM
         let networkResource = try await NetworkClient().get(id: networkId)
-        let gatewayIP = networkResource.status.ipv4Gateway.description
+        guard let gatewayIP = networkResource.knownGateway?.description else {
+            throw ContainerizationError(.invalidState, message: "network \(networkId) isn't running: \(networkResource.startError ?? "")")
+        }
 
         let image = try await EmbeddedDNSImage.ensure(
             containerSystemConfig: containerSystemConfig,

@@ -317,7 +317,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         _ flush: @escaping @Sendable () async throws -> Void
     ) async -> Bool {
-        guard let attempt = breaker.begin(containerId: container.id) else {
+        guard let attempt = breaker.begin(containerId: DockerContainerID.hexId(for: container)) else {
             log.debug(
                 "Skipping guest sync for \(container.id): an earlier sync timed out; until it returns or the trip expires the rootfs is used as-is"
             )
@@ -1677,7 +1677,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
 /// later). Only containers whose flush timed out get one, so the map is bounded by
 /// the wedged containers the server has seen.
 final class GuestFlushBreaker: @unchecked Sendable {
-    /// The daemon's breaker, shared by archive reads and `/pause`.
+    /// The daemon's breaker, by Docker id, shared by archive reads and `/pause`.
     static let shared = GuestFlushBreaker()
 
     /// How long a trip lasts before one probe flush is allowed.
@@ -1779,12 +1779,5 @@ final class GuestFlushBreaker: @unchecked Sendable {
             trips[id] = trip
             return true
         }
-    }
-}
-
-extension GuestFlushBreaker: NativeIdKeyed {
-    /// A renamed container is stopped: a trip of its guest is over.
-    func renameNativeId(from oldId: String, to newId: String) {
-        lock.withLock { trips[oldId] = nil }
     }
 }

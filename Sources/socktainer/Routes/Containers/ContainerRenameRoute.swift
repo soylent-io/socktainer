@@ -41,12 +41,12 @@ extension ContainerRenameRoute {
                 throw Abort(
                     .conflict,
                     reason:
-                        "Cannot rename container \(containerId): socktainer can only rename containers that have never been started"
+                        "Cannot rename container \(containerId): it has run and was created by an older version of Apple container or socktainer"
                 )
-            } catch ClientContainerError.renameRequiresStopped(let containerId) {
+            } catch ClientContainerError.renameBusy(let containerId) {
                 throw Abort(
                     .conflict,
-                    reason: "Cannot rename container \(containerId): socktainer can only rename stopped containers"
+                    reason: "Cannot rename container \(containerId): it is being started, stopped or restarted, or a client waits for its start"
                 )
             } catch {
                 req.logger.error("Failed to rename container \(id): \(error)")

@@ -21,7 +21,9 @@ struct RequestedAddresses: Equatable {
     }
 
     func validate(in network: NetworkResource) throws {
-        try validate(ipv4Subnet: network.status.ipv4Subnet, ipv6Subnet: network.status.ipv6Subnet)
+        // Checked at start instead if the network isn't running and has no configured subnet.
+        guard let ipv4Subnet = network.knownIPv4Subnet else { return }
+        try validate(ipv4Subnet: ipv4Subnet, ipv6Subnet: network.status.ipv6Subnet)
     }
 
     func validate(ipv4Subnet: CIDRv4, ipv6Subnet: CIDRv6?) throws {

@@ -39,7 +39,7 @@ extension ContainerAttachWSRoute {
                 Task {
                     if container.status == .stopped {
                         await handleStopped(
-                            ws: ws, req: req, client: client, hexId: id, container: container, query: query)
+                            ws: ws, req: req, client: client, hexId: DockerContainerID.hexId(for: container), container: container, query: query)
                     } else {
                         await handleRunning(ws: ws, req: req, container: container, query: query)
                     }
@@ -101,9 +101,7 @@ extension ContainerAttachWSRoute {
 
         let process = started.process
         // Joins the run `POST /start` opened for this start.
-        let runEpoch = await DieEventOwnership.shared.beginRun(id: container.id)
-
-        await ProcessRegistry.shared.set(id: container.id, process: process)
+        let runEpoch = await ContainerAttachRoute.joinRun(of: container, hexId: hexId, process: process)
 
         let broadcaster = req.application.storage[EventBroadcasterKey.self]
         // A bootstrap attach streams the process stdio regardless of query flags.
@@ -146,7 +144,7 @@ extension ContainerAttachWSRoute {
                 await ContainerAttachRoute.broadcastInteractiveDetach(
                     container: container,
                     channelActive: false,
-                    recordedExitCode: await ContainerExitCodeStore.shared.get(id: container.id),
+                    recordedExitCode: await ContainerExitCodeStore.shared.get(id: NativeIdStores.nativeId(container.id, hexId: hexId)),
                     broadcaster: broadcaster
                 )
             }
@@ -210,13 +208,14 @@ extension ContainerAttachWSRoute {
         var logHandle: FileHandle? = nil
         var attempts = 0
         let maxAttempts = 200  // 200 × 50 ms = 10 s
+        let hexId = DockerContainerID.hexId(for: container)
         while logHandle == nil {
             guard !ws.isClosed, attempts < maxAttempts else {
                 try? await ws.close()
                 return
             }
             attempts += 1
-            if let fhs = try? await ContainerClient().logs(id: container.id), !fhs.isEmpty {
+            if let fhs = try? await NativeIdStores.following(container.id, hexId: hexId, { try await ContainerClient().logs(id: $0) }), !fhs.isEmpty {
                 logHandle = fhs[0]
                 if fhs.count > 1 { try? fhs[1].close() }
                 break
@@ -230,13 +229,13 @@ extension ContainerAttachWSRoute {
         }
         defer { try? fileHandle.close() }
 
-        let containerClient = ContainerClient()
+        let containerClient = ReconnectingContainerClient()
 
         @Sendable func broadcastDetachIfStillRunning() async {
             await ContainerAttachRoute.broadcastLogDetach(
                 container: container,
                 stream: stream,
-                currentStatus: (try? await containerClient.get(id: container.id))?.status,
+                currentStatus: await containerClient.status(of: container),
                 broadcaster: broadcaster
             )
         }
@@ -261,8 +260,8 @@ extension ContainerAttachWSRoute {
                     break
                 }
             } else {
-                let current = try? await containerClient.get(id: container.id)
-                if current?.status.isActive != true {
+                let status = await containerClient.status(of: container)
+                if status?.isActive != true {
                     if let flush = try? fileHandle.read(upToCount: 4096), !flush.isEmpty {
                         try? await ws.send(raw: flush, opcode: .binary)
                     }

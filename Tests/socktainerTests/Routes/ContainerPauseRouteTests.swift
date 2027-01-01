@@ -296,7 +296,7 @@ struct HealthCheckPauseTests {
     }
 }
 
-private actor ManagerBox {
+actor ManagerBox {
     private(set) var manager: HealthCheckManager?
     func set(_ manager: HealthCheckManager) { self.manager = manager }
 }

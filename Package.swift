@@ -26,7 +26,7 @@ let package = Package(
         .macOS(.v15)
     ],
     dependencies: [
-        .package(url: "https://github.com/soylent-io/container.git", exact: "1.8.0-multiarch.14"),
+        .package(url: "https://github.com/soylent-io/container.git", exact: "1.8.0-multiarch.15"),
         .package(url: "https://github.com/soylent-io/containerization.git", exact: "0.60.1-multiarch.14"),
         .package(url: "https://github.com/vapor/vapor.git", from: "4.121.3"),
         .package(url: "https://github.com/apple/swift-log.git", from: "1.11.0"),

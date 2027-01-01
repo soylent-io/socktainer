@@ -120,7 +120,7 @@ struct HealthCheckManagerTests {
         let cfg = HealthcheckConfig(Test: ["CMD", "true"], Interval: 1_000_000, Timeout: 1_000_000_000, Retries: 3, StartPeriod: nil)
         await mgr.start(containerId: "old", config: cfg)
         #expect(try await pollUntil(timeoutSeconds: 10) { await mgr.currentHealth(for: "old")?.Status == "healthy" })
-        await mgr.rename(from: "old", to: "new")
+        await mgr.rename(from: "old", to: "new", running: false)
         #expect(await mgr.currentHealth(for: "new")?.Status == "healthy")
         #expect(await mgr.currentHealth(for: "old") == nil)
         try await Task.sleep(for: .milliseconds(50))
@@ -131,6 +131,62 @@ struct HealthCheckManagerTests {
         #expect(await mgr.currentHealth(for: "old")?.Status == "starting", "a new container under the old name starts its own")
         await mgr.stop(containerId: "old")
         await mgr.stop(containerId: "new")
+    }
+
+    @Test("a rename of a running container keeps its loop going under the new name, and ignores a probe that failed meanwhile")
+    func renameKeepsRunningLoop() async throws {
+        let renamed = CallCounter()
+        let failures = CallCounter()
+        let box = ManagerBox()
+        let mgr = HealthCheckManager(
+            probe: { id, _, _ in
+                if id == "new" {
+                    await renamed.increment()
+                    return 0
+                }
+                // The container is renamed under the first probe, which then doesn't find it.
+                await box.manager?.rename(from: "old", to: "new", running: true)
+                await failures.increment()
+                return 1
+            },
+            intervalFloorNs: 1_000_000
+        )
+        await box.set(mgr)
+        let cfg = HealthcheckConfig(Test: ["CMD", "true"], Interval: 1_000_000, Timeout: 1_000_000_000, Retries: 1, StartPeriod: nil)
+        await mgr.start(containerId: "old", config: cfg)
+        #expect(try await pollUntil(timeoutSeconds: 10) { await renamed.value > 1 })
+        let health = await mgr.currentHealth(for: "new")
+        #expect(health?.Status == "healthy")
+        #expect(health?.Log.allSatisfy { $0.ExitCode == 0 } == true)
+        #expect(await failures.value == 1)
+        #expect(await mgr.currentHealth(for: "old") == nil)
+        await mgr.stop(containerId: "new")
+    }
+
+    @Test("a rename ends the loop an earlier container left under the new name")
+    func renameEndsLeftoverLoop() async throws {
+        let probes = CallCounter()
+        let mgr = HealthCheckManager(
+            probe: { _, cmd, _ in
+                guard cmd == ["left"] else { return 0 }
+                await probes.increment()
+                return 1
+            },
+            intervalFloorNs: 1_000_000
+        )
+        func config(_ cmd: String) -> HealthcheckConfig {
+            HealthcheckConfig(Test: ["CMD", cmd], Interval: 1_000_000, Timeout: 1_000_000_000, Retries: 1, StartPeriod: nil)
+        }
+        await mgr.start(containerId: "web", config: config("left"))
+        await mgr.start(containerId: "tmp", config: config("own"))
+        #expect(try await pollUntil(timeoutSeconds: 10) { await probes.value > 0 })
+        await mgr.rename(from: "tmp", to: "web", running: true)
+        try await Task.sleep(for: .milliseconds(50))
+        let settled = await probes.value
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await probes.value == settled)
+        #expect(await mgr.currentHealth(for: "web")?.Status == "healthy")
+        await mgr.stop(containerId: "web")
     }
 
     @Test("start is idempotent")

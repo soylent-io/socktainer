@@ -94,7 +94,6 @@ extension ContainerRestartRoute {
                 nativeId: restarted.id,
                 eventId: hexId,
                 image: restarted.configuration.image.reference,
-                name: restarted.id,
                 labels: LabelNormalization.restore(restarted.configuration.labels),
                 ip: ContainerStartRoute.dnsAttachmentIP(in: restartedSnapshot),
                 refreshCache: restartedSnapshot != nil,

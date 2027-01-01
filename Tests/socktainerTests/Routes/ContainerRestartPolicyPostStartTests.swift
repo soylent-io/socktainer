@@ -491,7 +491,7 @@ struct ContainerRestartPolicyPostStartTests {
         await ContainerRestartState.shared.markExplicitlyStopped(id: nativeId)
         let broadcaster = EventBroadcaster()
         await ContainerStartRoute.armRestartObserver(
-            nativeId: nativeId, eventId: nativeId, image: "", name: nativeId, labels: [:], ip: nil, refreshCache: false,
+            nativeId: nativeId, eventId: nativeId, image: "", labels: [:], ip: nil, refreshCache: false,
             restartPolicy: RestartPolicy(Name: "always", MaximumRetryCount: nil), generation: generation,
             runEpoch: await DieEventOwnership.shared.beginRun(id: nativeId), broadcaster: broadcaster, dnsServer: nil,
             healthManager: nil, client: mock, logger: Logger(label: "test"))

@@ -33,8 +33,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/soylent-io/container.git",
       "state" : {
-        "revision" : "86c6960e2f3b69fc44c4c92dc12bc77e5f885fa6",
-        "version" : "1.8.0-multiarch.14"
+        "revision" : "57f14f93ed9ea81fb464adba44ade438177e76b1",
+        "version" : "1.8.0-multiarch.15"
       }
     },
     {
