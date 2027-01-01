@@ -164,6 +164,8 @@ struct PipeFdOwnershipTests {
                 return
             }
             let all = [pipes.stdin, pipes.stdout, pipes.stderr].flatMap { [$0!.read.fileDescriptor, $0!.write.fileDescriptor] }
+            let witnesses = all.map { Darwin.dup($0) }
+            defer { witnesses.forEach { Darwin.close($0) } }
             struct SendFailed: Error {}
             do {
                 _ = try await pipes.handOff { stdio -> Int in
@@ -172,8 +174,8 @@ struct PipeFdOwnershipTests {
                 }
                 Issue.record("handOff should rethrow")
             } catch {}
-            for fd in all {
-                #expect(Darwin.fcntl(fd, F_GETFD) == -1, "fd \(fd) must be closed after a failed handOff")
+            for (fd, witness) in zip(all, witnesses) {
+                #expect(isClosed(fd, witness: witness), "fd \(fd) must be closed after a failed handOff")
             }
         }
 
@@ -192,12 +194,14 @@ struct PipeFdOwnershipTests {
             }
             let passed = [pipes.stdin!.read, pipes.stdout!.write, pipes.stderr!.write].map(\.fileDescriptor)
             let kept = [pipes.stdin!.write, pipes.stdout!.read, pipes.stderr!.read].map(\.fileDescriptor)
+            let witnesses = passed.map { Darwin.dup($0) }
+            defer { witnesses.forEach { Darwin.close($0) } }
             struct SendFailed: Error {}
             do {
                 _ = try await pipes.handOff(onFailure: .passedEnds) { _ -> Int in throw SendFailed() }
                 Issue.record("handOff should rethrow")
             } catch {}
-            for fd in passed { #expect(Darwin.fcntl(fd, F_GETFD) == -1, "passed fd \(fd) must be closed") }
+            for (fd, witness) in zip(passed, witnesses) { #expect(isClosed(fd, witness: witness), "passed fd \(fd) must be closed") }
             for fd in kept { #expect(Darwin.fcntl(fd, F_GETFD) >= 0, "kept fd \(fd) must stay open") }
         }
 
