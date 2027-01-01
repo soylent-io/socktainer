@@ -68,7 +68,7 @@ jobs:
   package:
     name: Universal zip and installer
     needs: build
-    runs-on: macos-26
+    runs-on: macos-26-intel  # any Mac will do, and arm64 runners are scarce
     timeout-minutes: 30
     permissions:
       contents: write
