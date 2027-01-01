@@ -3,7 +3,7 @@
 - **K1 — Formulae build from source.** No signing identity is needed, and Homebrew's Xcode
   requirement already holds on these Macs. The release assets are for users without Homebrew.
 - **K2 — Universal release.** The workflow builds and tests on `macos-26` (arm64) and
-  `macos-26-intel` (x86_64), joins the binaries with `lipo`, signs ad hoc, and puts a zip, an
+  `macos-26-intel` (x86_64), then on the latter joins the binaries with `lipo`, signs ad hoc, and puts a zip, an
   unsigned installer and `SHA256SUMS` in a draft release, published by hand. A manual run builds
   the same assets as workflow artifacts. Without a Developer ID nothing is notarized; the README
   says how to open the downloads.
