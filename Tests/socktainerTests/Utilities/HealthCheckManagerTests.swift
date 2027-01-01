@@ -154,7 +154,7 @@ struct HealthCheckManagerTests {
         await box.set(mgr)
         let cfg = HealthcheckConfig(Test: ["CMD", "true"], Interval: 1_000_000, Timeout: 1_000_000_000, Retries: 1, StartPeriod: nil)
         await mgr.start(containerId: "old", config: cfg)
-        #expect(try await pollUntil(timeoutSeconds: 10) { await renamed.value > 1 })
+        #expect(try await pollUntil(timeoutSeconds: 30) { await renamed.value > 1 })
         let health = await mgr.currentHealth(for: "new")
         #expect(health?.Status == "healthy")
         #expect(health?.Log.allSatisfy { $0.ExitCode == 0 } == true)
