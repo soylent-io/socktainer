@@ -358,26 +358,30 @@ final class VolumeCopyUpTests {
         let resume = DispatchSemaphore(value: 0)
         let copies = OSAllocatedUnfairLock(initialState: 0)
 
-        async let create: Void = ContainerCreateRoute.populateEmptyVolumes(
-            [(source: fixture.volume.path, destination: "/data", copyData: true)],
-            for: container, appSupportPath: fixture.directory, logger: logger, rebuilding: rebuilding,
-            listContainers: {
-                if time == .beforeCopyUp { try await takeOut() }
-                return []
-            },
-            copyUp: { candidates, rootfs, logger in
-                let isFirst = copies.withLock {
-                    $0 += 1
-                    return $0 == 1
-                }
-                if time == .duringCopyUp, isFirst {
-                    // Fails, as it does when the rootfs goes away under it.
-                    copy.finish()
-                    resume.wait()
-                    return
-                }
-                ContainerCreateRoute.copyUpBlocking(candidates, fromRootfs: rootfs, logger: logger)
-            })
+        defer { resume.signal() }
+        // Not awaited by a test that gives up: it may wait for the rebuild forever.
+        let create = Task {
+            await ContainerCreateRoute.populateEmptyVolumes(
+                [(source: fixture.volume.path, destination: "/data", copyData: true)],
+                for: container, appSupportPath: fixture.directory, logger: logger, rebuilding: rebuilding,
+                listContainers: {
+                    if time == .beforeCopyUp { try await takeOut() }
+                    return []
+                },
+                copyUp: { candidates, rootfs, logger in
+                    let isFirst = copies.withLock {
+                        $0 += 1
+                        return $0 == 1
+                    }
+                    if time == .duringCopyUp, isFirst {
+                        // Fails, as it does when the rootfs goes away under it.
+                        copy.finish()
+                        resume.wait()
+                        return
+                    }
+                    ContainerCreateRoute.copyUpBlocking(candidates, fromRootfs: rootfs, logger: logger)
+                })
+        }
         if time == .duringCopyUp {
             for await _ in copying {}
             try await takeOut()
@@ -387,7 +391,7 @@ final class VolumeCopyUpTests {
         #expect(VolumeCopyUp.isEmpty(volumeImagePath: fixture.volume.path))
         try fixture.registerRootfs(fixture.rootfs, forContainer: container.id)
         await rebuilding.remove([container.id])
-        await create
+        try #require(try await boundedValue(create) != nil)
 
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(fixture.volume.path))
         #expect(try reader.readFile(at: FilePath("/PG_VERSION")) == Data("17\n".utf8))
