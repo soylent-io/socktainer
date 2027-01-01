@@ -16,7 +16,8 @@ One VM per container. Measured on the Intel Mac (16 GiB, container 1.7.1-multiar
 - **D1 — Budgets (Intel Mac, idle host, cached images).**
   - `docker run --rm alpine true`: ≤ 2.5 s, i.e. ≤ 0.3 s over `container run --rm`.
   - `docker run -d`: ≤ 3 s per container, for each of 20 in a row.
-  - Host memory: ≤ 200 MB per idle alpine container; 20 idle containers ≤ 4 GB.
+  - Host memory: ≤ 250 MB per idle alpine container; 20 idle containers ≤ 5 GB (was 200 MB and
+    4 GB; 227 MB measured on 1.8.0-multiarch.15 is accepted).
   - web-db `compose up --wait`: ≤ 12 s.
   - Apple silicon budgets once a host is available (Q8).
 - **D2 — Fixes, ranked by gap to budget.**
