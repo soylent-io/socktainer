@@ -418,6 +418,8 @@ struct ClientArchiveServicePreStartTests {
             let path = name == "." ? file : "\(name)/\(file)"
             #expect(entries.contains { StagedCopyArchive.normalize($0.path) == path && $0.type == type }, "\(file): \(entries)")
         }
+        // The CLI renames what it copies to a new directory by the first `.` of each entry.
+        if name == "." { #expect(entries.first?.path == "./" && entries.allSatisfy { $0.path.hasPrefix("./") }, "\(entries)") }
     }
 
     @Test(
@@ -482,6 +484,92 @@ struct ClientArchiveServicePreStartTests {
             ])
         try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
         return (fixture, try fixture.makeContainer(id: "web"))
+    }
+
+    @Test("names that are one to the host's file system stay apart, and none is written through a symlink")
+    func namesEqualOnTheHost() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+        let victim = fixture.appSupport.appendingPathComponent("victim")
+        // A path short enough for a symlink's target in an inode (59 bytes).
+        let short = URL(fileURLWithPath: "/tmp/\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: short) }
+        try fixture.writeSnapshot(
+            digest: "abc123", files: ["/d/a": "new", "/d/b/victim": "new"], links: ["/d/A": "\(short.path)/victim", "/d/B": short.path])
+        try FileManager.default.createSymbolicLink(at: short, withDestinationURL: fixture.appSupport)
+        try Data("old".utf8).write(to: victim)
+        try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
+
+        let tar = try await fixture.service.getArchive(container: try fixture.makeContainer(id: "web"), path: "/d").tarData
+
+        #expect(try String(contentsOf: victim, encoding: .utf8) == "old")
+        #expect(try fixture.tarEntries(tar).map(\.path) == ["d/", "d/A", "d/B", "d/a", "d/b/", "d/b/victim"])
+    }
+
+    @Test("a directory keeps its closed directories, `._a` files and symlinks that lead out of it")
+    func everythingInADirectory() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+        try fixture.writeSnapshot(
+            digest: "abc123", files: ["/dir/closed/._a": "1", "/dir/closed/b": "2"], links: ["/dir/out": "../etc"],
+            directories: ["/dir/closed": 0, "/spool": 0o600])
+        try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
+        let container = try fixture.makeContainer(id: "web")
+
+        let tar = try await fixture.service.getArchive(container: container, path: "/dir/.").tarData
+        let spool = try await fixture.service.getArchive(container: container, path: "/spool/.").tarData
+
+        // Not by `tarEntries`: libarchive reads `._a` as another file's metadata.
+        for name in ["./closed/", "./closed/._a", "./closed/b", "./out"] { #expect(tar.range(of: Data(name.utf8)) != nil, "\(name)") }
+        #expect(try fixture.tarEntries(spool).map(\.path) == ["./"])
+    }
+
+    @Test("symlinks with long targets are archived, and followed on the way to the directory")
+    func longSymlinks() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+        let store = "/store/" + String(repeating: "x", count: 60)
+        let long = String(repeating: "y/", count: 1000) + "z"
+        try fixture.writeSnapshot(
+            digest: "abc123", files: ["\(store)/conf/a": "1"],
+            links: ["/current": store, "\(store)/conf/link": "a", "\(store)/conf/long": long])
+        try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
+        let container = try fixture.makeContainer(id: "web")
+
+        let entries = try fixture.tarEntries(try await fixture.service.getArchive(container: container, path: "/current/conf").tarData)
+        #expect(entries.map(\.path) == ["conf/", "conf/a", "conf/link", "conf/long"])
+        #expect(entries.map(\.symlinkTarget) == [nil, nil, "a", long])
+
+        let link = try await fixture.service.getArchive(container: container, path: "/current").stat
+        #expect(link.linkTarget == store)
+    }
+
+    @Test("a directory that holds itself is archived once")
+    func directoryInItself() async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+        try fixture.writeSnapshot(digest: "abc123", files: ["/dir/loop-name/a": ""])
+        try pointFileNameToRoot("loop-name", in: fixture.appSupport.appendingPathComponent("snapshots/abc123/snapshot"))
+        try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
+        let container = try fixture.makeContainer(id: "web")
+
+        let tar = try await fixture.service.getArchive(container: container, path: "/").tarData
+
+        #expect(try fixture.tarEntries(tar).map(\.path).filter { !$0.hasPrefix("lost+found") } == ["./", "dir/"])
+    }
+
+    @Test(
+        "a file name that is not UTF-8 or can't be one is an error, not an endless walk",
+        arguments: ["/", "/.", "/dir/."], [[0xe9], Array("/..".utf8), [0]] as [[UInt8]])
+    func invalidFileName(path: String, ending: [UInt8]) async throws {
+        let fixture = PreStartFixture()
+        defer { fixture.cleanUp() }
+        try fixture.writeSnapshot(digest: "abc123", files: ["/dir/a": "", path == "/dir/." ? "/dir/broken-nameX" : "/broken-nameX": ""])
+        try breakFileName("broken-nameX", with: ending, in: fixture.appSupport.appendingPathComponent("snapshots/abc123/snapshot"))
+        try fixture.writeRuntimeConfig(containerId: "web", snapshotDigest: "abc123")
+        let container = try fixture.makeContainer(id: "web")
+
+        await #expect(throws: InvalidFileNameError.self) { try await fixture.service.getArchive(container: container, path: path) }
     }
 
     @Test("a symlink in the snapshot is served as a symlink, dangling included")
@@ -836,10 +924,15 @@ private struct PreStartFixture {
 
     /// Build an ext4 snapshot under snapshots/<digest>/snapshot (the layout
     /// Apple Container produces at image create time).
-    func writeSnapshot(digest: String, files: [String: String], links: [String: String] = [:]) throws {
+    func writeSnapshot(
+        digest: String, files: [String: String], links: [String: String] = [:], directories: [String: UInt16] = [:]
+    ) throws {
         let dir = appSupport.appendingPathComponent("snapshots/\(digest)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let formatter = try EXT4.Formatter(FilePath(dir.appendingPathComponent("snapshot").path))
+        for (path, mode) in directories {
+            try formatter.create(path: FilePath(path), mode: EXT4.Inode.Mode(.S_IFDIR, mode), recursion: true)
+        }
         for (path, contents) in files {
             let stream = InputStream(data: Data(contents.utf8))
             stream.open()
@@ -927,14 +1020,14 @@ private struct PreStartFixture {
     /// Parse a tar's entries (path + file type) via ArchiveReader — unlike
     /// filesystem extraction this sees the raw entry list, so it can assert
     /// there is no leading "./" directory entry.
-    func tarEntries(_ data: Data) throws -> [(path: String, type: URLFileResourceType)] {
+    func tarEntries(_ data: Data) throws -> [(path: String, type: URLFileResourceType, symlinkTarget: String?)] {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("entries-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let tarPath = dir.appendingPathComponent("archive.tar")
         try data.write(to: tarPath)
         let reader = try ArchiveReader(file: tarPath)
-        return reader.makeStreamingIterator().map { entry, _ in (entry.path ?? "", entry.fileType) }
+        return reader.makeStreamingIterator().map { entry, _ in (entry.path ?? "", entry.fileType, entry.symlinkTarget) }
     }
 
     func extractTar(_ data: Data) throws -> URL {

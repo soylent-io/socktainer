@@ -95,6 +95,23 @@ final class VolumeCopyUpTests {
         #expect(try reader.readFile(at: FilePath("/seed.txt")) == Data("hello\n".utf8))
     }
 
+    @Test("a file name that is not UTF-8 is an error, not an endless walk")
+    func invalidFileName() throws {
+        let fixture = CopyUpFixture()
+        defer { fixture.cleanUp() }
+        try fixture.makeVolume()
+        try fixture.makeRootfs { formatter in
+            try formatter.create(path: FilePath("/data"), mode: EXT4.Inode.Mode(.S_IFDIR, 0o755))
+            try fixture.writeFile(formatter, "/data/broken-nameX", "", mode: 0o644)
+        }
+        try breakFileName("broken-nameX", in: fixture.rootfs)
+
+        #expect(throws: InvalidFileNameError.self) {
+            try VolumeCopyUp.populate(
+                volumeImagePath: fixture.volume.path, fromRootfs: fixture.rootfs.path, sourcePath: "/data", logger: logger)
+        }
+    }
+
     @Test("the rebuild leaves no /lost+found behind")
     func dropsLostAndFound() throws {
         let fixture = CopyUpFixture()

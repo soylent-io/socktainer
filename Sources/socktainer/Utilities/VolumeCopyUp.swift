@@ -197,7 +197,7 @@ enum VolumeCopyUp {
         fileBuffer: UnsafeMutableBufferPointer<UInt8>,
         logger: Logger
     ) throws {
-        for name in try reader.listDirectory(source) where name != "." && name != ".." {
+        for name in try reader.listFileNames(source) where name != "." && name != ".." {
             let child = source.join(name)
             let childTarget = target.join(name)
             let (inodeNumber, inode) = try reader.stat(child, followSymlinks: false)
