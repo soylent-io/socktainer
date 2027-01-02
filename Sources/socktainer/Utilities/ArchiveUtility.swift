@@ -212,21 +212,55 @@ struct ArchiveUtility {
     /// the archive, which the caller applies to the copy. Refuses one that a symlink from
     /// the same archive now leads out of it.
     static func extractedFile(_ relativePath: String, in directory: URL) throws -> URL {
-        func resolved(_ url: URL) throws -> String {
-            guard let path = realpath(url.path, nil) else {
-                throw ClientArchiveError.operationFailed(message: "archive entry missing after extraction: \(relativePath)")
-            }
-            defer { free(path) }
-            return String(cString: path)
+        guard let file = resolvedPath(directory.appendingPathComponent(relativePath).path), let root = resolvedPath(directory.path) else {
+            throw ClientArchiveError.operationFailed(message: "archive entry missing after extraction: \(relativePath)")
         }
-        let file = try resolved(directory.appendingPathComponent(relativePath))
-        guard file.utf8.starts(with: (try resolved(directory) + "/").utf8) else {
-            throw ClientArchiveError.invalidArchive(reason: "\(relativePath) is replaced by a symlink")
+        guard file.utf8.starts(with: (root + "/").utf8) else {
+            throw ClientArchiveError.invalidArchive(reason: "\(relativePath) is outside the archive")
+        }
+        var status = stat()
+        guard lstat(file, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
+            throw ClientArchiveError.invalidArchive(reason: "\(relativePath) is not a file")
         }
         guard chmod(file, 0o600) == 0 else {
             throw ClientArchiveError.operationFailed(message: "can't read \(relativePath): \(String(cString: strerror(errno)))")
         }
         return URL(fileURLWithPath: file)
+    }
+
+    /// Throws if an archive extracted to `directory` left a symlink there that doesn't lead to
+    /// something inside it. Not with `FileManager`, which leaves out `._*` names.
+    static func refuseSymlinksLeaving(_ directory: URL) throws {
+        func failure(_ path: String, _ code: Int32) -> ClientArchiveError {
+            .operationFailed(message: "can't read \(path): \(String(cString: strerror(code)))")
+        }
+        guard let root = resolvedPath(directory.path) else { throw failure(directory.path, errno) }
+        var paths = [strdup(root), nil]
+        defer { free(paths[0]) }
+        guard let tree = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { throw failure(root, errno) }
+        defer { fts_close(tree) }
+        errno = 0
+        while let entry = fts_read(tree) {
+            let path = String(cString: entry.pointee.fts_path)
+            switch Int32(entry.pointee.fts_info) {
+            case FTS_SL, FTS_SLNONE:
+                guard let target = resolvedPath(path), target.utf8.starts(with: (root + "/").utf8) else {
+                    throw ClientArchiveError.invalidArchive(reason: "\(path.dropFirst(root.count + 1)) is a symlink that doesn't lead to a file in the archive")
+                }
+            case FTS_DNR, FTS_ERR, FTS_NS:
+                throw failure(path, entry.pointee.fts_errno)
+            default:
+                break
+            }
+            errno = 0
+        }
+        guard errno == 0 else { throw failure(root, errno) }
+    }
+
+    private static func resolvedPath(_ path: String) -> String? {
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     static func unpack(

@@ -96,6 +96,27 @@ struct ClientImageServiceLoadTests {
         }
     }
 
+    @Test("an archive with a symlink out of it is refused and what it leads to left alone", arguments: ["index.json", "blobs/sha256", "._a"])
+    func symlinkOutOfTheArchiveIsRefused(name: String) async throws {
+        let fixture = try ImageTarballFixture()
+        defer { fixture.cleanUp() }
+
+        let manifest = try fixture.writeImage()
+        try fixture.writeTopIndex(manifests: [
+            fixture.tagged(manifest, as: "crafted-link:latest"),
+            fixture.tagged(fixture.manifestWithoutBlobs(arch: "amd64"), as: "crafted-link:latest"),
+        ])
+        let (tarball, outside) = try fixture.makeTarball(replacing: name)
+        let before = try FileManager.default.subpathsOfDirectory(atPath: outside.path).sorted()
+        let index = outside.appendingPathComponent("index.json")
+        let content = try? Data(contentsOf: index)
+
+        await #expect(throws: ClientArchiveError.self) { try await fixture.load(tarball) }
+
+        #expect(try FileManager.default.subpathsOfDirectory(atPath: outside.path).sorted() == before)
+        #expect((try? Data(contentsOf: index)) == content)
+    }
+
     @Test("a multi-tag save sharing one manifest blob loads every tag, even when its blobs are already in the store")
     func multiTagSaveLoadsEveryTag() async throws {
         let fixture = try ImageTarballFixture()
@@ -463,6 +484,42 @@ private struct ImageTarballFixture {
         let tarball = workDir.appendingPathComponent(name)
         try ArchiveUtility.create(tarPath: tarball, from: layoutDir)
         return tarball
+    }
+
+    /// A tarball of the layout whose entry `name` is a symlink to that file or directory, kept in
+    /// the returned directory.
+    func makeTarball(replacing name: String) throws -> (tarball: URL, outside: URL) {
+        let outside = workDir.appendingPathComponent("outside")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        let original = layoutDir.appendingPathComponent(name)
+        let target = outside.appendingPathComponent(original.lastPathComponent)
+        if FileManager.default.fileExists(atPath: original.path) {
+            try FileManager.default.moveItem(at: original, to: target)
+        } else {
+            try Data("outside".utf8).write(to: target)
+        }
+        let tarball = workDir.appendingPathComponent("linked.tar")
+        let writer = try ArchiveWriter(format: .paxRestricted, filter: .none, file: tarball)
+        for path in try FileManager.default.subpathsOfDirectory(atPath: layoutDir.path) {
+            var isDirectory: ObjCBool = false
+            let file = layoutDir.appendingPathComponent(path)
+            guard FileManager.default.fileExists(atPath: file.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
+            let data = try Data(contentsOf: file)
+            let entry = WriteEntry()
+            entry.path = path
+            entry.fileType = .regular
+            entry.permissions = 0o644
+            entry.size = Int64(data.count)
+            try writer.writeEntry(entry: entry, data: data)
+        }
+        let link = WriteEntry()
+        link.path = name
+        link.fileType = .symbolicLink
+        link.permissions = 0o777
+        link.symlinkTarget = target.path
+        try writer.writeEntry(entry: link, data: nil)
+        try writer.finishEncoding()
+        return (tarball, outside)
     }
 
     func makeCompressedTarball(_ compression: Filter) throws -> URL {

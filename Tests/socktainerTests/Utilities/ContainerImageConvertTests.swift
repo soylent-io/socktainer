@@ -116,6 +116,56 @@ struct ContainerImageConvertTests {
         #expect(layer.digest == "sha256:\(content.sha256Hex())")
         #expect(layer.size == content.count)
     }
+
+    @Test("a config or layer named outside the archive is refused and left alone", arguments: [true, false])
+    func namesOutsideTheArchiveAreRefused(config: Bool) async throws {
+        let fixture = try DockerArchiveFixture()
+        defer { fixture.cleanUp() }
+
+        let victim = fixture.root.appendingPathComponent("victim")
+        try Data("precious".utf8).write(to: victim)
+        // Enough `..` to reach the same file from any folder.
+        let name = String(repeating: "../", count: 40) + victim.path.dropFirst()
+        try fixture.writeManifest(config: config ? name : "\(fixture.writeConfig()).json", layer: name)
+
+        await #expect(throws: ClientArchiveError.self) {
+            try await ContainerImageUtility.convertDockerTarToOCI(
+                dockerFormatPath: fixture.dockerFormatDir, ociLayoutPath: fixture.ociLayoutDir, logger: Logger(label: "test"))
+        }
+        #expect(try String(contentsOf: victim, encoding: .utf8) == "precious")
+    }
+
+    @Test("a layer that is a directory is refused and can still be removed")
+    func directoryAsLayer() async throws {
+        let fixture = try DockerArchiveFixture()
+        defer { fixture.cleanUp() }
+        try fixture.writeManifest(config: "\(fixture.writeConfig()).json", layer: fixture.writeLayer())
+
+        await #expect(throws: ClientArchiveError.self) {
+            try await ContainerImageUtility.convertDockerTarToOCI(
+                dockerFormatPath: fixture.dockerFormatDir, ociLayoutPath: fixture.ociLayoutDir, logger: Logger(label: "test"))
+        }
+        try FileManager.default.removeItem(at: fixture.dockerFormatDir)
+    }
+
+    @Test("a layer that is a symlink to another one in the archive is stored by content")
+    func symlinkedLayerIsStored() async throws {
+        let fixture = try DockerArchiveFixture()
+        defer { fixture.cleanUp() }
+
+        let layerDigest = try fixture.writeLayer()
+        let copy = fixture.dockerFormatDir.appendingPathComponent("copy")
+        try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: copy.appendingPathComponent("layer.tar").path, withDestinationPath: "../\(layerDigest)/layer.tar")
+        try fixture.writeManifest(config: "\(fixture.writeConfig()).json", layer: "copy/layer.tar")
+
+        _ = try await ContainerImageUtility.convertDockerTarToOCI(
+            dockerFormatPath: fixture.dockerFormatDir, ociLayoutPath: fixture.ociLayoutDir, logger: Logger(label: "test"))
+
+        #expect(try fixture.onlyManifest().layers.map(\.digest) == ["sha256:\(layerDigest)"])
+        #expect(fixture.blobExists(layerDigest))
+    }
 }
 
 private struct DockerArchiveFixture {
@@ -176,6 +226,11 @@ private struct DockerArchiveFixture {
         }
         let manifest = "[\(objects.joined(separator: ","))]"
         try Data(manifest.utf8).write(to: dockerFormatDir.appendingPathComponent("manifest.json"))
+    }
+
+    func writeManifest(config: String, layer: String) throws {
+        let manifest: [[String: Any]] = [["Config": config, "Layers": [layer]]]
+        try JSONSerialization.data(withJSONObject: manifest).write(to: dockerFormatDir.appendingPathComponent("manifest.json"))
     }
 
     func onlyManifest() throws -> Manifest {
