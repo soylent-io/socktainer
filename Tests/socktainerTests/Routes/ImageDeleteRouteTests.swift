@@ -110,7 +110,8 @@ struct ImageDeleteRouteTests {
         try await ClientImageService.delete(
             id: rawId,
             containerSystemConfig: ContainerSystemConfig(),
-            imageStore: store
+            imageStore: store,
+            runningContainersUsing: { _, _ in [] }
         )
 
         // The normalized reference must have been used for the delete call.
@@ -130,7 +131,8 @@ struct ImageDeleteRouteTests {
         try await ClientImageService.delete(
             id: normalized,
             containerSystemConfig: ContainerSystemConfig(),
-            imageStore: store
+            imageStore: store,
+            runningContainersUsing: { _, _ in [] }
         )
 
         #expect(store.deleteCalls == [normalized])
@@ -150,7 +152,8 @@ struct ImageDeleteRouteTests {
         let result = try await ClientImageService.delete(
             id: "test:v1",
             containerSystemConfig: ContainerSystemConfig(),
-            imageStore: store
+            imageStore: store,
+            runningContainersUsing: { _, _ in [] }
         )
 
         #expect(result.untagged == "docker.io/library/test:v1")
@@ -166,7 +169,7 @@ struct ImageDeleteRouteTests {
         store.byID = true
 
         do {
-            _ = try await ClientImageService.delete(id: "abc123abc123", containerSystemConfig: ContainerSystemConfig(), imageStore: store)
+            _ = try await ClientImageService.delete(id: "abc123abc123", containerSystemConfig: ContainerSystemConfig(), imageStore: store, runningContainersUsing: { _, _ in [] })
             Issue.record("expected ClientImageError.conflict")
         } catch ClientImageError.conflict(let id) {
             #expect(id == "abc123abc123")
@@ -229,7 +232,7 @@ struct ImageDeleteRouteTests {
         store.refsShouldThrow = true
 
         await #expect(throws: NSError.self) {
-            try await ClientImageService.delete(id: "abc123abc123", containerSystemConfig: ContainerSystemConfig(), imageStore: store)
+            try await ClientImageService.delete(id: "abc123abc123", containerSystemConfig: ContainerSystemConfig(), imageStore: store, runningContainersUsing: { _, _ in [] })
         }
         #expect(store.deleteCalls.isEmpty)
     }
@@ -239,7 +242,8 @@ struct ImageDeleteRouteTests {
         let store = FakeImageStore(storedNormalized: "docker.io/library/test:v1")
         store.byID = true
 
-        let result = try await ClientImageService.delete(id: "abc123abc123", containerSystemConfig: ContainerSystemConfig(), imageStore: store)
+        let result = try await ClientImageService.delete(
+            id: "abc123abc123", containerSystemConfig: ContainerSystemConfig(), imageStore: store, runningContainersUsing: { _, _ in [] })
 
         #expect(result.untagged == "docker.io/library/test:v1")
         #expect(result.deletedDigest == "sha256:abc123")
@@ -257,7 +261,8 @@ struct ImageDeleteRouteTests {
         let result = try await ClientImageService.delete(
             id: "test:latest",
             containerSystemConfig: ContainerSystemConfig(),
-            imageStore: store
+            imageStore: store,
+            runningContainersUsing: { _, _ in [] }
         )
 
         #expect(result.untagged == "docker.io/library/test:latest")
@@ -272,7 +277,8 @@ struct ImageDeleteRouteTests {
         _ = try await ClientImageService.delete(
             id: "test:latest",
             containerSystemConfig: ContainerSystemConfig(),
-            imageStore: store
+            imageStore: store,
+            runningContainersUsing: { _, _ in [] }
         )
 
         #expect(store.cleanUpCallCount == 1, "GC must run after delete to free orphaned blobs")
@@ -288,7 +294,8 @@ struct ImageDeleteRouteTests {
         let result = try await ClientImageService.delete(
             id: "test:latest",
             containerSystemConfig: ContainerSystemConfig(),
-            imageStore: store
+            imageStore: store,
+            runningContainersUsing: { _, _ in [] }
         )
 
         #expect(result.untagged == "docker.io/library/test:latest")
@@ -304,6 +311,7 @@ struct ImageDeleteRouteTests {
             id: "postgres:16",
             containerSystemConfig: ContainerSystemConfig(),
             imageStore: store,
+            runningContainersUsing: { _, _ in [] },
             releaseCachedImageReaders: { releases.record(cleanUpCount: store.cleanUpCallCount) }
         )
 
@@ -320,6 +328,7 @@ struct ImageDeleteRouteTests {
             id: "postgres:16",
             containerSystemConfig: ContainerSystemConfig(),
             imageStore: store,
+            runningContainersUsing: { _, _ in [] },
             releaseCachedImageReaders: { releases.record(cleanUpCount: store.cleanUpCallCount) }
         )
 

@@ -242,7 +242,7 @@ struct ImageIDResolverTests {
         let current = Self.stored(full, digest: "sha256:\(Self.indexHex)", annotated: full)
         let store = FakePruneStore(images: [legacy, current])
 
-        let result = try await ClientImageService.delete(id: "foo", containerSystemConfig: Self.config, imageStore: store)
+        let result = try await ClientImageService.delete(id: "foo", containerSystemConfig: Self.config, imageStore: store, runningContainersUsing: { _, _ in [] })
 
         #expect(await store.deleteCalls == [full])
         #expect(result.untagged == full)
