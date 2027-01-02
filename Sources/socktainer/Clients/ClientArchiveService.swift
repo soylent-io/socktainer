@@ -408,6 +408,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
         let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
+        let image = try FileHandle(forReadingFrom: rootfsPath)
         let existsInRootfs = reader.exists(FilePath(normalizedPath))
         // The rootfs reader cannot see volume and bind mounts; a running
         // container answers through an exec in its own mount namespace.
@@ -429,7 +430,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             size: inode.size,
             mode: goFileMode(posixMode: UInt32(inode.mode)),
             mtime: dockerPathStatTimestamp(Date(timeIntervalSince1970: TimeInterval(inode.mtime))),
-            linkTarget: (inode.isSymlink ? readSymlinkTarget(reader: reader, path: normalizedPath) : nil) ?? ""
+            linkTarget: (inode.isSymlink ? readSymlinkTarget(reader: reader, image: image, path: normalizedPath) : nil) ?? ""
         )
     }
 
@@ -450,6 +451,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
         // Open the ext4 filesystem
         let reader = try EXT4.EXT4Reader(blockDevice: FilePath(rootfsPath.path))
+        let image = try FileHandle(forReadingFrom: rootfsPath)
 
         // Check if path exists and get stat. Like moby's lstat-based path
         // resolution, a final-component symlink is reported as the symlink
@@ -481,32 +483,20 @@ struct ClientArchiveService: ClientArchiveProtocol {
             size: inode.size,
             mode: goFileMode(posixMode: UInt32(inode.mode)),
             mtime: dockerPathStatTimestamp(Date(timeIntervalSince1970: TimeInterval(inode.mtime))),
-            linkTarget: (inode.isSymlink ? readSymlinkTarget(reader: reader, path: normalizedPath) : nil) ?? ""
+            linkTarget: (inode.isSymlink ? readSymlinkTarget(reader: reader, image: image, path: normalizedPath) : nil) ?? ""
         )
 
-        // Create temporary directory for tar creation
-        let tempDir = FileManager.default.temporaryDirectory
-        let sessionId = UUID().uuidString
-        let stagingDir = tempDir.appendingPathComponent("\(sessionId)-staging")
-        let tarPath = tempDir.appendingPathComponent("\(sessionId).tar")
-
-        defer {
-            try? FileManager.default.removeItem(at: stagingDir)
-            try? FileManager.default.removeItem(at: tarPath)
-        }
+        let tarPath = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).tar")
+        defer { try? FileManager.default.removeItem(at: tarPath) }
 
         let baseName = (normalizedPath as NSString).lastPathComponent
 
         if inode.isDirectory {
-            // Directories: stage the subtree, then archive it. Entries are
-            // `./`-prefixed — accepted by docker cp.
-            try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-
-            // Extract the requested path to the staging directory
-            try extractPathToDirectory(reader: reader, sourcePath: normalizedPath, destDir: stagingDir)
-
-            // Create tar archive from the staging directory
-            try ArchiveUtility.create(tarPath: tarPath, from: stagingDir)
+            let writer = try ArchiveWriter(format: .paxRestricted, filter: .none, file: tarPath)
+            let directory = resolvedDirectory(reader: reader, image: image, path: normalizedPath)
+            let name = baseName == ".." || baseName == "/" ? (directory as NSString).lastPathComponent : baseName
+            try archiveDirectory(reader: reader, image: image, path: directory, name: name == "/" ? nil : name, writer: writer)
+            try writer.finishEncoding()
         } else {
             // Single file or symlink: emit exactly one tar entry named after
             // the basename, matching moby's archivePath output (no `./`
@@ -521,7 +511,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
             entry.group = inode.fullGid
             entry.modificationDate = Date(timeIntervalSince1970: TimeInterval(inode.mtime))
             if inode.isSymlink {
-                entry.symlinkTarget = readSymlinkTarget(reader: reader, path: normalizedPath)
+                entry.symlinkTarget = readSymlinkTarget(reader: reader, image: image, path: normalizedPath)
             }
             let data = inode.isRegularFile ? try reader.readFile(at: FilePath(normalizedPath)) : nil
             if let data {
@@ -1293,7 +1283,7 @@ struct ClientArchiveService: ClientArchiveProtocol {
 
     /// The guest command that archives a directory for GET /archive: entries
     /// are prefixed with the directory's own name, as the rootfs reader's
-    /// (`extractPathToDirectory`) and Docker's are; the root is archived as `.`.
+    /// (`archiveDirectory`) and Docker's are; the root is archived as `.`.
     func guestDirectoryArchiveCommand(path: String) -> String {
         let check = "command -v tar >/dev/null 2>&1 || exit 42; "
         let name = (path as NSString).lastPathComponent
@@ -1504,27 +1494,10 @@ struct ClientArchiveService: ClientArchiveProtocol {
         }
     }
 
-    /// Read a symlink's target.
-    ///
-    /// EXT4.EXT4Reader has no public symlink API — `readFile(followSymlinks:
-    /// false)` rejects symlink inodes with `notAFile`, and `followSymlinks:
-    /// true` returns the *target file's* content. Fast symlinks (target < 60
-    /// bytes, the overwhelming majority in practice) store the target inline
-    /// in the inode block field, which is public; slow symlinks (>= 60 bytes)
-    /// are not readable through the public API and report nil.
-    private func readSymlinkTarget(reader: EXT4.EXT4Reader, path: String) -> String? {
-        guard
-            let inode = try? reader.stat(FilePath(path), followSymlinks: false).inode,
-            inode.isSymlink
-        else {
-            return nil
-        }
-        let targetLength = inode.size
-        guard targetLength > 0, targetLength < 60 else {
-            return nil
-        }
-        let blockBytes = Mirror(reflecting: inode.block).children.map { $0.value as! UInt8 }
-        return String(bytes: blockBytes.prefix(Int(targetLength)), encoding: .utf8)
+    /// The target of the symlink `path`; nil if it is none or can't be read.
+    private func readSymlinkTarget(reader: EXT4.EXT4Reader, image: FileHandle, path: String) -> String? {
+        guard let inode = try? reader.stat(FilePath(path), followSymlinks: false).inode, inode.isSymlink else { return nil }
+        return inode.symlinkTarget(in: image, blockSize: reader.superBlock.blockSize)
     }
 
     private func validateArchiveEntries(
@@ -1562,66 +1535,61 @@ struct ClientArchiveService: ClientArchiveProtocol {
         try Self.throwIfCorrupt(archiveReader)
     }
 
-    /// Extract a path from the ext4 filesystem to a local directory.
-    /// Symlinks are reported as symlinks (non-following stat, matching moby's
-    /// lstat semantics) — recursive children are only listed for real
-    /// directories, never followed through symlinks.
-    private func extractPathToDirectory(reader: EXT4.EXT4Reader, sourcePath: String, destDir: URL) throws {
-        let (_, inode) =
-            try (try? reader.stat(FilePath(sourcePath), followSymlinks: false))
-            ?? reader.stat(FilePath(sourcePath))
-        let baseName = sourcePath == "/" ? nil : (sourcePath as NSString).lastPathComponent
+    /// The directory `path` without symlinks, as `EXT4Reader` can look at a symlink itself only by a
+    /// path without others. `path` if that can't be told.
+    private func resolvedDirectory(reader: EXT4.EXT4Reader, image: FileHandle, path: String) -> String {
+        guard let resolved = try? StagedCopyArchive.resolve(path, target: { readSymlinkTarget(reader: reader, image: image, path: "/" + $0) }),
+            let found = try? reader.stat(FilePath("/" + resolved), followSymlinks: false).inodeNumber,
+            let wanted = try? reader.stat(FilePath(path)).inodeNumber, found == wanted
+        else { return path }
+        return "/" + resolved
+    }
 
-        if inode.isDirectory {
-            let dirDest: URL
-            if let baseName {
-                dirDest = destDir.appendingPathComponent(baseName)
-                try FileManager.default.createDirectory(at: dirDest, withIntermediateDirectories: true)
-                try FileManager.default.setAttributes(
-                    [.posixPermissions: NSNumber(value: inode.permissions)],
-                    ofItemAtPath: dirDest.path
-                )
-            } else {
-                dirDest = destDir
+    /// Archives the directory `path` under `name`, as moby does: `/dir` as `dir/`, `dir/a`, and `/dir/.`
+    /// as `./`, `./a`, whose first `.` the CLI replaces by the new directory it copies to. The root,
+    /// without a name, is `./`, `a`. Symlinks are archived as such, never followed.
+    ///
+    /// Nothing is staged on the host: its file system may take two names of the guest for one (`A`, `a`),
+    /// and would then write through a symlink the guest made.
+    private func archiveDirectory(reader: EXT4.EXT4Reader, image: FileHandle, path: String, name: String?, writer: ArchiveWriter) throws {
+        // A list, not recursion, and no directory twice: the guest decides how deep this goes, and can
+        // write a directory that holds itself to its disk.
+        var pending = [(path: path, name: name ?? ".")]
+        var seen: Set<EXT4.InodeNumber> = []
+        while let (path, entryName) = pending.popLast() {
+            guard path.utf8.count < 4096 else {
+                throw ClientArchiveError.operationFailed(message: "lstat \(path.prefix(64))...: file name too long")
             }
+            let (inodeNumber, inode) = try (try? reader.stat(FilePath(path), followSymlinks: false)) ?? reader.stat(FilePath(path))
+            let entry = WriteEntry(writer)
+            entry.path = entryName
+            entry.permissions = inode.permissions
+            entry.owner = inode.fullUid
+            entry.group = inode.fullGid
+            entry.modificationDate = Date(timeIntervalSince1970: TimeInterval(inode.mtime))
 
-            // Recursively extract contents
-            let entries = try reader.listDirectory(FilePath(sourcePath))
-            for entry in entries {
-                let childPath = sourcePath == "/" ? "/\(entry)" : "\(sourcePath)/\(entry)"
-                try extractPathToDirectory(reader: reader, sourcePath: childPath, destDir: dirDest)
-            }
-        } else if inode.isRegularFile {
-            // Read file contents
-            let fileData = try reader.readFile(at: FilePath(sourcePath))
-            guard let baseName else {
-                throw ClientArchiveError.invalidPath(path: sourcePath)
-            }
-            let fileDest = destDir.appendingPathComponent(baseName)
-
-            // Write file
-            try fileData.write(to: fileDest)
-
-            // Set permissions and modification time
-            let mtimeDate = Date(timeIntervalSince1970: TimeInterval(inode.mtime))
-            try FileManager.default.setAttributes(
-                [
-                    .posixPermissions: NSNumber(value: inode.permissions),
-                    .modificationDate: mtimeDate,
-                ],
-                ofItemAtPath: fileDest.path
-            )
-        } else if inode.isSymlink {
-            // Read symlink target
-            if let target = readSymlinkTarget(reader: reader, path: sourcePath) {
-                guard let baseName else {
-                    throw ClientArchiveError.invalidPath(path: sourcePath)
+            if inode.isDirectory {
+                // Seen before: one that holds itself, one moved meanwhile, or a name the reader takes for its
+                // sibling's (`é` in two forms).
+                guard seen.insert(inodeNumber).inserted else { continue }
+                entry.fileType = .directory
+                try writer.writeEntry(entry: entry, data: nil as UnsafeRawBufferPointer?)
+                let prefix = seen.count == 1 && name == nil ? "" : entryName + "/"
+                for child in try reader.listFileNames(FilePath(path)).reversed() {
+                    pending.append((path == "/" ? "/\(child)" : "\(path)/\(child)", prefix + child))
                 }
-                let linkDest = destDir.appendingPathComponent(baseName)
-                try FileManager.default.createSymbolicLink(atPath: linkDest.path, withDestinationPath: target)
+            } else if inode.isRegularFile {
+                let data = try reader.readFile(at: FilePath(path))
+                entry.fileType = .regular
+                entry.size = Int64(data.count)
+                try writer.writeEntry(entry: entry, data: data)
+            } else if inode.isSymlink, let target = readSymlinkTarget(reader: reader, image: image, path: path) {
+                entry.fileType = .symbolicLink
+                entry.symlinkTarget = target
+                try writer.writeEntry(entry: entry, data: nil as UnsafeRawBufferPointer?)
             }
+            // Skip other file types (devices, fifos, sockets)
         }
-        // Skip other file types (devices, fifos, sockets)
     }
 
 }
