@@ -79,8 +79,8 @@ struct ContainerStartSteps: Sendable {
     var checkNetworkContainer: @Sendable (ContainerSnapshot) async throws -> Void = { _ in }
     var prepare: @Sendable (ContainerSnapshot) async throws -> Void
     var bootstrap: @Sendable ([FileHandle?]) async throws -> any ClientProcess
-    /// Stops the VM `bootstrap` booted, before its process was started.
-    var stopBooted: @Sendable () async throws -> Void
+    /// Stops the VM `bootstrap` booted, before its process was started: only that `ClientProcess.run`, if known.
+    var stopBooted: @Sendable (_ run: String?) async throws -> Void
     var beforeStart: @Sendable (String) async throws -> Void = { try await ExtraHostsFile.refresh(containerId: $0) }
     var waitForExit: ContainerRestartRecovery.ExitWaiter = { try await ContainerInitExitWaiter.wait(nativeId: $0) }
     var retryDelayNs: UInt64 = 100_000_000
@@ -115,7 +115,7 @@ struct ContainerStartSteps: Sendable {
     /// Stops the VM of a container whose start failed before its process was started, if the container
     /// is still there and known to be stopped. Returns whether it tried; a failure is only logged.
     /// Waits `stopTimeout` at most, and also works when the caller is cancelled.
-    func cleanUpBooted(id: String, hexId: String) async -> Bool {
+    func cleanUpBooted(id: String, hexId: String, run: String?) async -> Bool {
         enum Progress { case lookingUp, abandoned, stopping, stopped }
         let logger = Logger(label: "socktainer.containers")
         let progress = Mutex(Progress.lookingUp)
@@ -129,7 +129,7 @@ struct ContainerStartSteps: Sendable {
                     return true
                 }
                 guard wanted else { return }
-                try await stopBooted()
+                try await stopBooted(run)
                 progress.withLock { $0 = .stopped }
             } catch {
                 logger.error("could not stop the VM of \(id) after its start failed: \(error)")

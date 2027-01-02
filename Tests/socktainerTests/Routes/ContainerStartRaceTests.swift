@@ -211,9 +211,9 @@ private actor FakeAppleContainer {
             prepare: { _ in },
             bootstrap: { _ in
                 let run = await self.bootstrap()
-                return FakeInitProcess(container: self, run: run, code: code, startError: startError, onStart: onStart, onExit: onExit)
+                return FakeInitProcess(container: self, launch: run, code: code, startError: startError, onStart: onStart, onExit: onExit)
             },
-            stopBooted: { await self.stop() },
+            stopBooted: { _ in await self.stop() },
             beforeStart: { _ in },
             waitForExit: { _ in
                 await self.waitForExit()
@@ -227,7 +227,8 @@ private actor FakeAppleContainer {
 private struct FakeInitProcess: ClientProcess {
     let id = "init"
     let container: FakeAppleContainer
-    let run: Int
+    let launch: Int
+    var run: String? { "run-\(launch)" }
     let code: Int32
     let startError: (any Error)?
     let onStart: @Sendable () async -> Void
@@ -241,7 +242,7 @@ private struct FakeInitProcess: ClientProcess {
     func resize(_ size: ContainerizationOS.Terminal.Size) async throws {}
     func kill(_ signal: Int32) async throws {}
     func wait() async throws -> Int32 {
-        await container.waitForExit(run: run)
+        await container.waitForExit(run: launch)
         await onExit()
         return code
     }
@@ -852,7 +853,7 @@ struct ContainerLifecycleTests {
     func failedAfterBootStopsVM(cancelled: Bool) async throws {
         let id = "gate-failed-after-boot-\(cancelled)"
         let container = try FakeAppleContainer(id)
-        let stops = Recorded<String>()
+        let stops = Recorded<String?>()
         let hang = Latch()
         defer { hang.open() }
         var steps = container.steps()
@@ -860,9 +861,9 @@ struct ContainerLifecycleTests {
             await hang.wait()
             throw Refused()
         }
-        steps.stopBooted = {
+        steps.stopBooted = { run in
             try Task.checkCancellation()
-            await stops.add(id)
+            await stops.add(run)
         }
         let failed = Task { [steps] in try await start(id, steps) }
         try await reachable(hang)
@@ -870,7 +871,7 @@ struct ContainerLifecycleTests {
         hang.open()
         let error = await #expect(throws: ClientContainerError.self) { try await failed.value }
         #expect(ClientContainerError.unwrappingFailedStart(try #require(error)).0 is Refused)
-        #expect(await stops.values == [id])
+        #expect(await stops.values == ["run-1"], "it stops only the run it booted")
     }
 
     @Test("a stop of the booted VM that fails or hangs does not hide the start's error or block the next start", arguments: [true, false])
@@ -882,7 +883,7 @@ struct ContainerLifecycleTests {
         var steps = container.steps()
         steps.beforeStart = { _ in throw Refused() }
         steps.stopTimeout = .milliseconds(50)
-        steps.stopBooted = {
+        steps.stopBooted = { _ in
             if hangs { await stop.wait() }
             throw CancellationError()
         }
@@ -908,7 +909,7 @@ struct ContainerLifecycleTests {
             failed.open()
             throw Refused()
         }
-        steps.stopBooted = { await stops.add(id) }
+        steps.stopBooted = { _ in await stops.add(id) }
         await #expect(throws: ClientContainerError.self) { try await start(id, steps) }
         #expect(await stops.values.isEmpty)
     }
@@ -928,8 +929,8 @@ struct ContainerLifecycleTests {
             await answered.add(id)
             return await container.get()
         }
-        steps.stopBooted = { await stops.add(id) }
-        #expect(await !steps.cleanUpBooted(id: id, hexId: "\(id)-hex"))
+        steps.stopBooted = { _ in await stops.add(id) }
+        #expect(await !steps.cleanUpBooted(id: id, hexId: "\(id)-hex", run: nil))
         hang.open()
         try #require(try await pollUntil(timeoutSeconds: 30) { await answered.values == [id] })
         try await Task.sleep(nanoseconds: 100_000_000)
@@ -942,7 +943,7 @@ struct ContainerLifecycleTests {
         let container = try FakeAppleContainer(id)
         var steps = container.steps()
         steps.beforeStart = { _ in throw ContainerizationError(.notFound, message: "network web not found") }
-        if stopFails { steps.stopBooted = { throw Refused() } }
+        if stopFails { steps.stopBooted = { _ in throw Refused() } }
         let error = try await #require(throws: ClientContainerError.self) { try await start(id, steps) }
         let cause = ClientContainerError.unwrappingFailedStart(error).error
         #expect(!ContainerStartRoute.isNotFound(cause))
@@ -955,7 +956,7 @@ struct ContainerLifecycleTests {
         let container = try FakeAppleContainer(id)
         let stops = Recorded<String>()
         var steps = container.steps(startError: Refused())
-        steps.stopBooted = { await stops.add(id) }
+        steps.stopBooted = { _ in await stops.add(id) }
         if !booted { steps.bootstrap = { _ in throw Refused() } }
         await #expect(throws: ClientContainerError.self) { try await start(id, steps) }
         #expect(await stops.values.isEmpty)
@@ -967,7 +968,7 @@ struct ContainerLifecycleTests {
         let container = try FakeAppleContainer(id)
         let stops = Recorded<String>()
         var steps = container.steps()
-        steps.stopBooted = { await stops.add(id) }
+        steps.stopBooted = { _ in await stops.add(id) }
         steps.beforeStart = { _ in
             await container.start()
             throw Refused()

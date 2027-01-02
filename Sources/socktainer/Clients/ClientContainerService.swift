@@ -624,10 +624,10 @@ struct ClientContainerService: ClientContainerProtocol {
                     throw await Self.bootstrapFailure(of: container, error: error, lookup: { try await self.joinedContainer($0, of: container) }) ?? error
                 }
             },
-            stopBooted: {
-                // Not `withClient`, whose retry could stop a later run. SIGKILL: nothing runs yet,
-                // and the runtime refuses a stop signal it does not know.
-                try await ContainerClient().stop(id: id, opts: ContainerStopOptions(timeoutInSeconds: 0, signal: "SIGKILL"))
+            stopBooted: { run in
+                // Not `withClient`, whose retry could stop a later run if an older API server told no `run`.
+                // SIGKILL: nothing runs yet, and the runtime refuses a stop signal it does not know.
+                try await ContainerClient().stop(id: id, opts: ContainerStopOptions(timeoutInSeconds: 0, signal: "SIGKILL"), run: run)
             })
     }
 
@@ -988,7 +988,7 @@ struct ClientContainerService: ClientContainerProtocol {
             guard runs else {
                 var error = error
                 // container stops the VM itself when the process fails to start.
-                if bootedWithoutProcess, await steps.cleanUpBooted(id: containerId, hexId: hexId), ContainerStartRoute.isNotFound(error) {
+                if bootedWithoutProcess, await steps.cleanUpBooted(id: containerId, hexId: hexId, run: booted?.run), ContainerStartRoute.isNotFound(error) {
                     error = BootedStartError(underlying: error)
                 }
                 await recordFailedLaunch(id: containerId, hexId: hexId, error: error, codeGeneration: codeGeneration)
