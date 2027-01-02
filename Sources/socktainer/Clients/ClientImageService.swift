@@ -719,6 +719,8 @@ struct ClientImageService: ClientImageProtocol {
         try FileManager.default.createDirectory(at: extractedPath, withIntermediateDirectories: true)
 
         try ArchiveUtility.extract(tarPath: tarballPath, to: extractedPath)
+        // Files are read and written below by names from the archive.
+        try ArchiveUtility.refuseSymlinksLeaving(extractedPath)
 
         // `docker buildx build --load`, the containerd "docker" exporter, and
         // `docker save` on modern Docker emit a tarball that is already a valid

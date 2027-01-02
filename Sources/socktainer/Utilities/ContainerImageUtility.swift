@@ -59,7 +59,7 @@ enum ContainerImageUtility {
             let configSrcPath = dockerFormatPath.appendingPathComponent(configFile)
 
             if FileManager.default.fileExists(atPath: configSrcPath.path) {
-                let (effectiveConfigDigest, configSize) = try resolveBlob(from: configSrcPath, claimedDigest: configDigest, in: blobsDir, logger: logger)
+                let (effectiveConfigDigest, configSize) = try storeBlob(configFile, of: dockerFormatPath, claimedDigest: configDigest, in: blobsDir, logger: logger)
 
                 var layerDescriptors: [[String: Any]] = []
 
@@ -68,7 +68,7 @@ enum ContainerImageUtility {
                     let layerSrcPath = dockerFormatPath.appendingPathComponent(layer)
 
                     if FileManager.default.fileExists(atPath: layerSrcPath.path) {
-                        let (effectiveLayerDigest, layerSize) = try resolveBlob(from: layerSrcPath, claimedDigest: layerDigest, in: blobsDir, logger: logger)
+                        let (effectiveLayerDigest, layerSize) = try storeBlob(layer, of: dockerFormatPath, claimedDigest: layerDigest, in: blobsDir, logger: logger)
                         layerDescriptors.append([
                             "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
                             "digest": "sha256:\(effectiveLayerDigest)",
@@ -535,24 +535,26 @@ enum ContainerImageUtility {
             mediaType: "application/vnd.oci.image.layer.v1.tar+gzip")
     }
 
-    /// Copies a docker-archive blob into the content-addressed store (skipping if already
-    /// present), then returns the digest it actually hashes to and its byte count —
-    /// relocating it to its real digest when the claimed one is wrong, so the manifest
-    /// never references a blob that was moved out from under it. Config and layer blobs
-    /// share this path so the two can't drift (an earlier divergence lost the real digest).
-    private static func resolveBlob(from source: URL, claimedDigest: String, in blobsDir: URL, logger: Logger) throws -> (digest: String, size: Int) {
-        let destination = blobsDir.appendingPathComponent(claimedDigest)
+    /// Copies a config or layer of an extracted docker-archive into the content-addressed store,
+    /// under the digest it actually hashes to, and returns that digest and its byte count. `name`
+    /// and `claimedDigest` come from the archive: one that leads out of it is refused, the other
+    /// never used as a path.
+    private static func storeBlob(
+        _ name: String, of archive: URL, claimedDigest: String, in blobsDir: URL, logger: Logger
+    ) throws -> (digest: String, size: Int) {
+        let source = try ArchiveUtility.extractedFile(name, in: archive)
+        let (digest, size) = try FileHashing.sha256OfFile(at: source)
+        if digest != claimedDigest {
+            logger.warning("Blob digest mismatch: expected \(claimedDigest), got \(digest)")
+        }
+        let destination = blobsDir.appendingPathComponent(digest)
         if !FileManager.default.fileExists(atPath: destination.path) {
             try FileManager.default.copyItem(at: source, to: destination)
         }
-        let (realDigest, size) = try FileHashing.sha256OfFile(at: destination)
-        guard realDigest != claimedDigest else { return (claimedDigest, size) }
-        logger.warning("Blob digest mismatch: expected \(claimedDigest), got \(realDigest)")
-        try moveBlob(from: destination, toDigest: realDigest, in: blobsDir)
-        return (realDigest, size)
+        return (digest, size)
     }
 
-    /// Relocates a blob copied under a claimed digest to its real one. The store is
+    /// Relocates a blob written under a temporary name to its digest. The store is
     /// content-addressed, so an existing target holds identical bytes — drop the
     /// redundant copy rather than fail moving onto it.
     private static func moveBlob(from source: URL, toDigest digest: String, in blobsDir: URL) throws {
