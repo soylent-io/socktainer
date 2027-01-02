@@ -159,8 +159,7 @@ struct ContainersTCK {
         let scope = TCK.name()
         try await TCK.withContainer(start: false, config: ["Labels": ["tck": "1", "tck-prune": scope]]) { id in
             try await TCK.check(
-                "CTR-040", .POST, "/containers/prune", query: ["filters": TCK.filters(["label": ["tck-prune=\(scope)"]])],
-                knownIssue: "#615 prune reports container names instead of ids"
+                "CTR-040", .POST, "/containers/prune", query: ["filters": TCK.filters(["label": ["tck-prune=\(scope)"]])]
             ) { $0["ContainersDeleted"].array.contains { $0.string == id } && $0["SpaceReclaimed"].int != nil }
             try await TCK.check("CTR-041", .GET, "/containers/{id}/json", id, expect: 404)
         }

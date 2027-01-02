@@ -268,7 +268,9 @@ protocol ClientContainerProtocol: Sendable {
     /// Sets a running container's memory limit, up to the memory it started with, until it stops.
     func setMemory(id: String, bytes: UInt64) async throws
     func delete(id: String) async throws
-    func rename(id: String, newName: String) async throws
+    /// Returns the container as it was before, with its Docker id, which may not be derived from it any
+    /// more; nil if it has that name already.
+    func rename(id: String, newName: String) async throws -> (container: ContainerSnapshot, hexId: String)?
     func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait
     func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64)
 }
@@ -1462,12 +1464,12 @@ struct ClientContainerService: ClientContainerProtocol {
     /// container 1.8.0-multiarch.9), keeping its Docker id. Others (`renamePath`) are rebuilt under
     /// the new name, which only one that never booted survives, as Compose's fresh replacement on
     /// recreate: the rebuild discards the rootfs.
-    func rename(id: String, newName: String) async throws {
+    func rename(id: String, newName: String) async throws -> (container: ContainerSnapshot, hexId: String)? {
         let newId = ContainerNameUtility.sanitize(newName)
         guard ManagedContainer.nameValid(newId) else {
             throw ClientContainerError.invalidName(newName)
         }
-        try await Self.admitRename(id, to: newId, lookup: { try await self.getContainer(id: $0) }, admission: Self.preStartInjectionAdmission) { held in
+        return try await Self.admitRename(id, to: newId, lookup: { try await self.getContainer(id: $0) }, admission: Self.preStartInjectionAdmission) { held in
             guard let container = try await self.getContainerWithoutPreparationWait(id: id) else {
                 throw ClientContainerError.notFound(id: id)
             }
@@ -1540,29 +1542,32 @@ struct ClientContainerService: ClientContainerProtocol {
     /// replace. The same name or a taken one answer at once. `body` checks again under `admission`,
     /// given the container whose starts are held off meanwhile (`exclusion`), and returns false to
     /// have a later pass try again. One held by a start, a stop or its exit is waited for; one with
-    /// an attach parked for its start is refused.
+    /// an attach parked for its start is refused. Returns the renamed container as it was before
+    /// and its Docker id; nil if it has that name already.
+    @discardableResult
     static func admitRename(
         _ id: String, to newId: String, lookup: (String) async throws -> ContainerSnapshot?,
         admission: VMLifecycleAdmission, timeout: Duration = .seconds(10), pollInterval: Duration = .milliseconds(50),
         state: ((String) async -> ContainerRestartState.ExitHandling)? = nil, exclusion: RenameExclusion = .shared,
         copyUps: PendingCopyUps = .shared, _ body: @Sendable (ContainerSnapshot) async throws -> Bool
-    ) async throws {
+    ) async throws -> (container: ContainerSnapshot, hexId: String)? {
         var firstDeadline: ContinuousClock.Instant?
         while true {
             guard let found = try await lookup(id) else { throw ClientContainerError.notFound(id: id) }
-            guard try await renameNeeded(found, to: newId, lookup: lookup) else { return }
+            guard try await renameNeeded(found, to: newId, lookup: lookup) else { return nil }
             await copyUps.waitUntilFinished(containerId: found.id)
             // Set after the first lookups, which may queue behind another rename or rebuild, and the copy-up.
             let deadline = firstDeadline ?? ContinuousClock.now + timeout
             firstDeadline = deadline
             if try await readyForRename(found, state: state) {
-                let renamed = try await exclusion.renaming(DockerContainerID.hexId(for: found)) {
+                let hexId = DockerContainerID.hexId(for: found)
+                let renamed = try await exclusion.renaming(hexId) {
                     guard await PendingAttachStart.shared.parkedToken(containerId: found.id) == nil else {
                         throw ClientContainerError.renameBusy(id: found.id)
                     }
                     return try await admission.withSlot { try await body(found) }
                 }
-                if renamed == true { return }
+                if renamed == true { return (found, hexId) }
             }
             guard ContinuousClock.now < deadline else { throw ClientContainerError.renameBusy(id: found.id) }
             try await Task.sleep(for: pollInterval)
@@ -1812,7 +1817,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 // included.
                 try await PreStartInjectionStore.shared.clear(containerId: container.id, hexId: hexId)
                 await removeExtraHosts(of: container)
-                deletedIds.append(container.id)
+                deletedIds.append(hexId)
             } catch {
                 continue
             }

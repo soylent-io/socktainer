@@ -752,13 +752,14 @@ private actor NetworkContainerClient: ClientContainerProtocol {
         calls.append("pause \(id)")
     }
     /// As `ClientContainerService.rename`: container won't rebuild a container others share the network of.
-    func rename(id: String, newName: String) async throws {
+    func rename(id: String, newName: String) async throws -> (container: ContainerSnapshot, hexId: String)? {
         let guests = NetworkContainerMode.guests(of: id, in: containers)
         guard guests.isEmpty else {
             throw ClientContainerError.conflict(
                 id: id, reason: "containers \(guests.joined(separator: ", ")) share its network namespace, so container \(id) can't be renamed")
         }
         calls.append("rename \(id)")
+        return nil
     }
     func wait(id: String, condition: ContainerWaitCondition) async throws -> RESTContainerWait { RESTContainerWait(statusCode: 0) }
     func prune(filters: [String: [String]]) async throws -> (deletedContainers: [String], spaceReclaimed: Int64) { ([], 0) }
