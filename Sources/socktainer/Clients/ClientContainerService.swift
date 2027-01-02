@@ -547,6 +547,7 @@ struct ClientContainerService: ClientContainerProtocol {
             prepare: { container in
                 try await self.prepareForStart(container: container, hexId: hexId, awaitingCopyUp: false)
                 try DockerEnvFile.restore(for: container.configuration.mounts)
+                try GeneratedFileMount.refuseReplaced(container.configuration.mounts)
             },
             bootstrap: { stdio in
                 try await self.containerClient.withClient { try await $0.bootstrap(id: id, stdio: stdio) }

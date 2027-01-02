@@ -14,7 +14,7 @@ enum StagedCopyArchive {
     private static let log = Logger(label: "socktainer.archive")
     /// Serializes snapshots and `status`: concurrent exports of one container would otherwise
     /// restore each other's ACL grants, and a copy or lstat of a file whose ACL changes fails.
-    private static let snapshotLock = NSLock()
+    static let snapshotLock = NSLock()
 
     /// One entry to add, with its path relative to the rootfs root.
     struct Entry {
@@ -61,7 +61,9 @@ enum StagedCopyArchive {
         for file in staged {
             let path = try resolve(file.guestPath, symlinks: symlinks)
             if covering.contains(where: { $0.isEmpty || path == $0 || path.hasPrefix($0 + "/") }) { continue }
-            for entry in try entries(guestPath: path, hostPath: file.hostPath) {
+            // A container can put a symlink in place of the copy's directories, also while this runs.
+            try GeneratedFileMount.refuseReplaced([file.mount])
+            for entry in try entries(guestPath: path, hostPath: GeneratedFileMount.withoutSymlinks(file.hostPath)) {
                 added[entry.path] = entry
             }
         }

@@ -76,6 +76,33 @@ struct StagedCopyArchiveTests {
         return url.path
     }
 
+    /// As a privileged container can do, which the directory is shared with.
+    private func replaceByLink(_ directory: URL, to target: URL) throws {
+        try FileManager.default.moveItem(at: directory, to: directory.appendingPathExtension("old"))
+        try FileManager.default.createSymbolicLink(at: directory, withDestinationURL: target)
+    }
+
+    @Test("a staged copy whose directory a container replaced by a symlink is not read", arguments: GeneratedFileMount.supportsNoFollow ? [false, true] : [false])
+    func replacedDirectory(duringExport: Bool) throws {
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = try stageFile("socktainer-prestart/web/files/etc/a", "a")
+        let config = try stageFile("socktainer-prestart/web/files/etc/app/config", "staged")
+        let outside = URL(fileURLWithPath: try stageFile("outside/config", "secret")).deletingLastPathComponent()
+        let staged = [PreStartInjectionStore.StagedFile(guestPath: "/etc/a", hostPath: first), .init(guestPath: "/etc/app/config", hostPath: config)]
+        let app = URL(fileURLWithPath: config).deletingLastPathComponent()
+        #expect(try merged(staged: staged).contents["etc/app/config"] == "staged")
+
+        if !duringExport { try replaceByLink(app, to: outside) }
+        var snapshots = 0
+        #expect(throws: (any Error).self) {
+            try merged(staged: staged) { _, _ in
+                snapshots += 1
+                if duringExport { try replaceByLink(app, to: outside) }
+            }
+        }
+        #expect(snapshots == (duringExport ? 1 : 0))
+    }
+
     @Test("a staged copy over a hardlink target leaves the other links with the rootfs content")
     func hardlinkTargetShadowed() throws {
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -250,7 +277,7 @@ struct StagedCopyArchiveTests {
     @Test("concurrent merges of an unreadable staged file all read it and leave no ACL behind")
     func concurrentUnreadableStagedFile() throws {
         defer { try? FileManager.default.removeItem(at: dir) }
-        let host = try stageFile("secret", "hidden")
+        let host = try stageFile("socktainer-prestart/web/files/etc/secret", "hidden")
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: host)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: host) }
         let rootfs = try writeRootfsTar()
