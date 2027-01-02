@@ -61,10 +61,29 @@ struct EventFilterTests {
         #expect(passing(["image": ["postgres"]]).isEmpty, "another registry's image has no short form")
     }
 
+    @Test func imagePinnedByDigest() {
+        let digest = "@sha256:" + String(repeating: "a", count: 64)
+        for reference in ["nginx", "nginx:1.27"] {
+            let pinned = DockerEvent.make(
+                type: "container", action: "create", actorID: "eeee", attributes: ["name": "pinned", "image": "docker.io/library/\(reference)\(digest)"])
+            #expect(EventFilter(["image": ["nginx"]]).matches(pinned))
+            #expect(EventFilter(["image": ["\(reference)\(digest)"]]).matches(pinned))
+            #expect(!EventFilter(["image": ["postgres"]]).matches(pinned))
+        }
+    }
+
+    @Test func containerByItsLongName() {
+        let name = String(repeating: "n", count: 70)
+        let long = DockerEvent.make(type: "container", action: "start", actorID: "ffff", attributes: ["name": ContainerNameUtility.sanitize(name)])
+        #expect(EventFilter(["container": [name]]).matches(long))
+        #expect(!EventFilter(["container": [name + "m"]]).matches(long))
+    }
+
     @Test func labelByKeyOrKeyAndValue() {
         #expect(passing(["label": ["role"]]) == ["web", "db"])
         #expect(passing(["label": ["role=front"]]) == ["web"])
-        #expect(passing(["label": ["role=front", "role=back"]]) == ["web", "db"])
+        #expect(passing(["label": ["role=front", "role=back"]]).isEmpty, "every label has to match")
+        #expect(passing(["label": ["role", "tier=1"]]) == ["web"])
         #expect(passing(["label": ["role=none"]]).isEmpty)
     }
 
