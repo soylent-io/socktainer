@@ -615,6 +615,7 @@ struct ClientContainerService: ClientContainerProtocol {
                 try await self.checkNetworkContainer(of: container)
                 try await self.prepareForStart(container: container, hexId: hexId, awaitingCopyUp: false)
                 try DockerEnvFile.restore(for: container.configuration.mounts)
+                try GeneratedFileMount.refuseReplaced(container.configuration.mounts)
             },
             bootstrap: { stdio in
                 do {

@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import socktainer
@@ -53,5 +54,31 @@ struct ExtraHostsFileTests {
         #expect(content.contains("10.1.2.3\tfoo\n"))
         #expect(!content.contains("\tgw"))
         #expect(!content.contains("\tweb"))
+    }
+
+    @Test("Overwrites the file in place, never what a symlink or a pipe put there leads to")
+    func overwritesOnlyItsOwnFile() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("extra-hosts-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let hosts = directory.appendingPathComponent("hosts")
+        try Data("a longer first version".utf8).write(to: hosts)
+        func inode() throws -> UInt64? { try FileManager.default.attributesOfItem(atPath: hosts.path)[.systemFileNumber] as? UInt64 }
+        let before = try inode()
+
+        try ExtraHostsFile.overwrite(hosts, with: "second")
+        #expect(try String(contentsOf: hosts, encoding: .utf8) == "second")
+        #expect(try inode() == before)
+
+        let victim = directory.appendingPathComponent("victim")
+        try Data("precious".utf8).write(to: victim)
+        let link = directory.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: victim)
+        #expect(throws: POSIXError.self) { try ExtraHostsFile.overwrite(link, with: "second") }
+        #expect(try String(contentsOf: victim, encoding: .utf8) == "precious")
+
+        let pipe = directory.appendingPathComponent("pipe")
+        try #require(mkfifo(pipe.path, 0o600) == 0)
+        #expect(throws: POSIXError.self) { try ExtraHostsFile.overwrite(pipe, with: "second") }
     }
 }

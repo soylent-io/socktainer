@@ -57,7 +57,9 @@ enum StagedCopyArchive {
         for file in staged {
             let path = try resolve(file.guestPath, symlinks: symlinks)
             if covering.contains(where: { $0.isEmpty || path == $0 || path.hasPrefix($0 + "/") }) { continue }
-            for entry in try entries(guestPath: path, hostPath: file.hostPath) {
+            // A container can put a symlink in place of the copy's directories, also while this runs.
+            try GeneratedFileMount.refuseReplaced([file.mount])
+            for entry in try entries(guestPath: path, hostPath: GeneratedFileMount.withoutSymlinks(file.hostPath)) {
                 added[entry.path] = entry
             }
         }

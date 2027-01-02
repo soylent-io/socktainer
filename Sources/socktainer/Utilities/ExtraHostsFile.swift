@@ -134,7 +134,19 @@ enum ExtraHostsFile {
             ip: stripSubnetFromIP(attachment.map { String(describing: $0.ipv4Address) }),
             hostname: hostname,
             gateway: attachment.map { String(describing: $0.ipv4Gateway) })
-        try content.write(to: directory.appendingPathComponent("hosts"), atomically: false, encoding: .utf8)
+        try overwrite(directory.appendingPathComponent("hosts"), with: content)
+    }
+
+    /// In place, as the file may be mounted already. A privileged container can reach the directory
+    /// and put something else there: a symlink isn't followed, nor a pipe waited for.
+    static func overwrite(_ file: URL, with content: String) throws {
+        let descriptor = open(file.path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o644)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var status = stat()
+        guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG else { throw POSIXError(.EFTYPE) }
+        try handle.truncate(atOffset: 0)
+        try handle.write(contentsOf: Data(content.utf8))
     }
 
     /// A booted container reports no networks until its init process runs, but the
